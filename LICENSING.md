@@ -38,6 +38,10 @@ terms (FM-1 devices only), as `platform/mvave/LICENSE.md` and `platform/mvave/TH
 and `bridge.h` are foma's; `tools/mvpack.py` is a Python port of fm1_open's `sdk/Package.cs` (MIT, kagaimiq and
 M-VAVE).
 
+PRO8: `src/`, `firmware.json`, and its changes to the rest, by its authors, on [foma](https://github.com/konsumer/foma).
+The synth engine, effects, tables, MIDI map and factory bank (`src/p800_*`, `tools/gen_pro8.py`, `tools/pro8/A.syx`)
+are ported from [PRO8](https://github.com/mtzvfilm/PRO8), (C) 2026 mtzvfilm, GPL-3.0-or-later.
+
 ## Third-party material
 
 | What                                                                                      | Licence     | Where                                           |

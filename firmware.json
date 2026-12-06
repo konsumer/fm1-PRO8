@@ -1,7 +1,7 @@
 {
   "name": "PRO8",
-  "version": "0.1",
-  "identity": "FM-1_97",
+  "version": "0.2",
+  "identity": "FM-1_07",
   "options": {
     "usb_audio": true,
     "trs_midi": true,

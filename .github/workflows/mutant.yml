@@ -1,0 +1,31 @@
+# Tells mutant.cloud about each release (https://github.com/konsumer/mutantcloud#for-makers-update-your-listing-from-ci).
+# Runs after "build" makes a tag's release (a release made with the workflow's own token starts no
+# "release: published" runs), or by hand for a tag: Actions -> mutant.cloud -> Run workflow.
+name: mutant.cloud
+on:
+  workflow_run:
+    workflows: [build]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v0.1)
+        required: true
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  publish:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: konsumer/mutantcloud@main
+        with:
+          tag: ${{ inputs.tag || github.event.workflow_run.head_branch }}
+          # only used the first time (when the repo isn't listed yet)
+          name: PRO8
+          devices: fm1

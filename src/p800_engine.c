@@ -981,13 +981,13 @@ static int voice_control(voice_t *v, int i) {
 }
 
 /* the audio part of tick_voice, n samples added to out */
-/* a released voice is quiet below these (Q30): its output under half a 16-bit step even with the filter at its
- * loudest (ring: RING_K x the ring's state) */
+/* a released voice is quiet below these (Q30): its output (y a vmul / 2^65 in 16-bit steps, |y| <= 2.8 in Q22
+ * measured over every patch, 4 assumed, vmul <= 1) stays under half a step: a = cv_as + 0.07 x the ring's state */
 #define P8_QUIET_CV 2048
 #ifndef P8_RES_ITERS
 #define P8_RES_ITERS 2 /* the resonance solve's passes a sample */
 #endif
-#define P8_QUIET_RING 8192
+#define P8_QUIET_RING 40000
 #if P8_PROF
 uint32_t p8_prof[P8_PR_N];
 #define PROF_LAP(k)              \

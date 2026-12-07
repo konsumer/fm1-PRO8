@@ -663,6 +663,89 @@ static void load_preset(int n) {
   publish_patch(0), publish_fx();
 }
 
+#if P8_BENCH
+/* ---------------------------------------------------------------- the bench (firmware.json "cflags":
+ * -DP8_BENCH=1 -DP8_PROF=1, run by tools/bench.py): every factory patch with an 8-note chord (arpeggiator off), then
+ * the heavy set-ups, over and over; one line each to the computer:
+ *   R name notes mean peak K O F A X    (load in % x 10 of the real-time budget; sections in % x 10 too) */
+#if !P8_PROF
+#error "P8_BENCH needs P8_PROF"
+#endif
+#include "bench.h"
+enum { B_FORCED = 5,
+       B_N = BANK_N + B_FORCED };
+static const char *const B_FORCED_NAME[B_FORCED] = {"idle", "A00-nofx", "A55-nofx", "A55-fx", "A55-uni8-fx"};
+static void bench_step(void) {
+  static const int CHORD[8] = {48, 52, 55, 59, 60, 64, 67, 71};
+  static int s = -1, phase, notes;
+  static uint32_t at;
+  static char name[24];
+  const uint32_t now = millis();
+  const int forced = s >= BANK_N;
+  if (s < 0) { /* a pass begins */
+    bench_puts("BEGIN PRO8 K O F A X\n");
+    store.g[G_ARPMODE] = 0, store.g[G_VOICES] = 8, store.g[G_UNI] = 8, store.g[G_POLYUNI] = 0, store.g[G_MONO] = 0;
+    publish_settings();
+    s = 0, phase = 0;
+  }
+  if (phase == 0) { /* load the sound, play the chord */
+    to_engine(0xB0, 120, 0);
+    notes = 8;
+    if (!forced) {
+      load_preset(s);
+      preset_label(s, name);
+    } else {
+      const int f = s - BANK_N;
+      const char *n = B_FORCED_NAME[f];
+      int i = 0;
+      for (; n[i]; i++) {
+        name[i] = n[i];
+      }
+      name[i] = 0;
+      load_preset(f <= 1 ? 0 : 55);
+      notes = f == 0 ? 0 : f == 4 ? 1
+                                  : 8;
+      fxv[FX_CH_ON] = fxv[FX_DL_ON] = fxv[FX_RV_ON] = f >= 3 ? 65535 : 0;
+      patch[71] = f == 4; /* unison */
+      publish_patch(0), publish_fx();
+    }
+    for (int i = 0; i < notes; i++) {
+      to_engine(0x90, (uint8_t)CHORD[i], 100);
+    }
+    at = now, phase = 1;
+  } else if (phase == 1 && now - at >= (forced ? 1000u : 300u)) { /* settled: measure from here */
+    cpu_take = 1;
+    at = now, phase = 2;
+  } else if (phase == 2 && now - at >= (forced ? 3000u : 700u) && !cpu_take && cpu_n) {
+    const uint32_t budget = prof_frames * 544u;
+    bench_puts("R "), bench_puts(name), bench_puts(" "), bench_int(notes), bench_puts(" ");
+    bench_int((int32_t)(cpu_sum / cpu_n)), bench_puts(" "), bench_int((int32_t)cpu_peak);
+    for (int k = 0; k < PR_N; k++) {
+      bench_puts(" ");
+      bench_int(budget ? (int32_t)((uint64_t)prof_sum[k] * 1000u / budget) : 0);
+    }
+    bench_puts("\n");
+    to_engine(0xB0, 120, 0);
+    if (++s == B_N) {
+      bench_puts("END\n");
+      s = -1;
+    }
+    phase = 0;
+  }
+  {
+    static int shown = -2;
+    if (shown != s) {
+      shown = s;
+      char t[32] = "BENCH ";
+      format_int(t + 6, s < 0 ? 0 : s + 1);
+      rect(0, 100, SCREEN_W, 20, BLACK);
+      text(10, 100, t, WHITE, FONT_SMALL);
+    }
+  }
+  bench_pump();
+}
+#endif
+
 /* ---------------------------------------------------------------- the screen */
 #define DIM RGB(110, 110, 110)
 #define DARK RGB(40, 40, 40)
@@ -967,6 +1050,10 @@ static void handle_midi(void) {
 }
 
 void loop(void) {
+#if P8_BENCH
+  bench_step();
+  return;
+#endif
   static uint8_t held[KEY_COUNT];
   /* keys */
   for (int k = 0; k < KEY_COUNT; k++) {

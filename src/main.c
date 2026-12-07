@@ -668,9 +668,6 @@ static void load_preset(int n) {
  * -DP8_BENCH=1 -DP8_PROF=1, run by tools/bench.py): every factory patch with an 8-note chord (arpeggiator off), then
  * the heavy set-ups, over and over; one line each to the computer:
  *   R name notes mean peak K O F A X    (load in % x 10 of the real-time budget; sections in % x 10 too) */
-#if !P8_PROF
-#error "P8_BENCH needs P8_PROF"
-#endif
 #include "bench.h"
 enum { B_FORCED = 5,
        B_N = BANK_N + B_FORCED };
@@ -684,11 +681,16 @@ static void bench_step(void) {
   const int forced = s >= BANK_N;
   if (s < 0) { /* a pass begins */
     bench_puts("BEGIN PRO8 K O F A X\n");
+    bench_micro();
     store.g[G_ARPMODE] = 0, store.g[G_VOICES] = 8, store.g[G_UNI] = 8, store.g[G_POLYUNI] = 0, store.g[G_MONO] = 0;
     publish_settings();
-    s = 0, phase = 0;
+    s = P8_BENCH == 2 ? BANK_N : 0, phase = 4, at = now; /* 2: the set-ups only */
   }
-  if (phase == 0) { /* load the sound, play the chord */
+  if (phase == 4) { /* the header out before any sound */
+    if (bench_r == bench_w && now - at >= 100u) {
+      phase = 0;
+    }
+  } else if (phase == 0) { /* load the sound, play the chord */
     to_engine(0xB0, 120, 0);
     notes = 8;
     if (!forced) {
@@ -717,15 +719,20 @@ static void bench_step(void) {
     cpu_take = 1;
     at = now, phase = 2;
   } else if (phase == 2 && now - at >= (forced ? 3000u : 700u) && !cpu_take && cpu_n) {
-    const uint32_t budget = prof_frames * 544u;
     bench_puts("R "), bench_puts(name), bench_puts(" "), bench_int(notes), bench_puts(" ");
     bench_int((int32_t)(cpu_sum / cpu_n)), bench_puts(" "), bench_int((int32_t)cpu_peak);
+#if P8_PROF /* the sections (without it: the load alone, no timer reads in the engine) */
+    const uint32_t budget = prof_frames * 544u;
     for (int k = 0; k < PR_N; k++) {
       bench_puts(" ");
       bench_int(budget ? (int32_t)((uint64_t)prof_sum[k] * 1000u / budget) : 0);
     }
+#endif
     bench_puts("\n");
     to_engine(0xB0, 120, 0);
+    at = now, phase = 3;
+  } else if (phase == 3 && bench_r == bench_w && now - at >= 100u) {
+    /* sent while quiet: an overloaded audio() leaves no time for USB */
     if (++s == B_N) {
       bench_puts("END\n");
       s = -1;

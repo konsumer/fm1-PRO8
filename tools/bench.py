@@ -6,6 +6,8 @@ goes back on.
 
   tools/bench.py                      the variants below: -Os (as released) and the engine at -O2
   tools/bench.py NAME='{"src/x.c": ["-O2"]}' ...   your own variants (firmware.json "cflags", added to the bench's)
+  tools/bench.py NAME='{"cflags": {...}, "options": {"usb_audio": false}}'   a variant with other options too
+  tools/bench.py --quick ...          only the set-ups, not every factory sound (-DP8_BENCH=2: a minute, not four)
   tools/bench.py --listen             only read the bench firmware that is already running
   tools/bench.py --keep               leave the bench firmware on (no reinstall of the normal one)
 
@@ -28,6 +30,7 @@ import flash  # noqa: E402
 BENCH = {"src/*.c": ["-DP8_PROF=1", "-DP8_BENCH=1"]}
 VARIANTS = {"Os": {}, "O2": {"src/p800*.c": ["-O2"]}}
 TIMEOUT = 600
+MICRO = {}  # variant -> {test: cycles a step}
 
 
 class Text:  # poly pressure ch 16 -> lines
@@ -55,10 +58,12 @@ class Text:  # poly pressure ch 16 -> lines
         self.d = []
 
 
-def build(cflags):
+def build(cflags, options=None):
   fw = ROOT / "firmware.json"
   orig = fw.read_text()
   cfg = json.loads(orig)
+  if options:
+    cfg["options"] = {**cfg.get("options", {}), **options}
   merged = {}
   for src in (cfg.get("cflags", {}), cflags):
     for k, v in src.items():
@@ -102,7 +107,10 @@ def listen(label):
         seen += 1
         if ln[:1] == ["BEGIN"]:
           started, rows, heads = True, [], ln[2:]
-        elif started and ln[:1] == ["R"] and len(ln) >= 6:
+          MICRO[label] = {}
+        elif started and ln[:1] == ["M"] and len(ln) == 3:
+          MICRO[label][ln[1]] = int(ln[2]) / 100
+        elif started and ln[:1] == ["R"] and len(ln) >= 5:
           rows.append([ln[1], int(ln[2])] + [int(x) for x in ln[3:]])
           print(f"\r{label}: {len(rows)} {ln[1]:<22}", end="", flush=True)
         elif started and ln[:1] == ["END"]:
@@ -119,6 +127,11 @@ def pct(v):
 
 def report(heads, results):
   names = list(results)
+  tests = [t for t in next(iter(MICRO.values()), {})]
+  if tests:
+    print("\ncycles a step (360 MHz)  " + "  ".join(f"{n:>8}" for n in names))
+    for t in tests:
+      print(f"{t:<24} " + "  ".join(f"{MICRO.get(n, {}).get(t, 0):8.1f}" for n in names))
   first = results[names[0]]
   forced = [r[0] for r in first if not re.fullmatch(r"[A-Z]\d\d", r[0])]
   by = {n: {r[0]: r for r in rows} for n, rows in results.items()}
@@ -144,8 +157,10 @@ def report(heads, results):
 
 def main():
   args = sys.argv[1:]
-  keep = "--keep" in args
-  args = [a for a in args if a != "--keep"]
+  keep, quick = "--keep" in args, "--quick" in args
+  args = [a for a in args if a not in ("--keep", "--quick")]
+  if quick:
+    BENCH["src/*.c"] = ["-DP8_PROF=1", "-DP8_BENCH=2"]
   out = ROOT / "build/bench"
   out.mkdir(parents=True, exist_ok=True)
   if args == ["--listen"]:
@@ -160,12 +175,14 @@ def main():
         variants[k] = json.loads(v) if v else {}
     results, heads = {}, []
     try:
-      for name, cf in variants.items():
+      for name, spec in variants.items():
+        opts = spec.get("options") if "options" in spec or "cflags" in spec else None
+        cf = spec.get("cflags", {}) if opts is not None or "cflags" in spec else spec
         cflags = {k: list(v) for k, v in BENCH.items()}
         for k, v in cf.items():
           cflags[k] = cflags.get(k, []) + v
         print(f"{name}: building")
-        pkg = build(cflags)
+        pkg = build(cflags, opts)
         print(f"{name}: installing")
         install(pkg)
         heads, results[name] = listen(name)

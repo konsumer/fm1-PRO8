@@ -981,6 +981,13 @@ static int voice_control(voice_t *v, int i) {
 }
 
 /* the audio part of tick_voice, n samples added to out */
+/* a released voice is quiet below these (Q30): its output under half a 16-bit step even with the filter at its
+ * loudest (ring: RING_K x the ring's state) */
+#define P8_QUIET_CV 2048
+#ifndef P8_RES_ITERS
+#define P8_RES_ITERS 2 /* the resonance solve's passes a sample */
+#endif
+#define P8_QUIET_RING 8192
 #if P8_PROF
 uint32_t p8_prof[P8_PR_N];
 #define PROF_LAP(k)              \
@@ -1077,7 +1084,7 @@ static void voice_audio(voice_t *v, int i, int32_t *out, int n, int32_t g0, int3
     int32_t o2c = m28(G, S1) + S2;
     int32_t B = (m28(v->G3, S1) + m28(G2, S2) + m28(G, S3) + S4) - m28(GB_RHF_Q28, o2c) - m28(GB_RR_Q28, m28(Gq, o2c) + Sq);
     int32_t u = 0, fbh = v->sfb;
-    for (int it = 0; it < 2; it++) { /* resonance OTA tanh: secant gain from the previous estimate, refined once */
+    for (int it = 0; it < P8_RES_ITERS; it++) { /* resonance OTA tanh: secant gain from the previous estimate, refined once */
       int32_t ke = m28(v->K, p8_fsec(m28(fbh, GB_RES_IVT)));
       int32_t kc = m28(ke, GB_C1);
       u = m28(xin - m28(kc, B - v->spost), p8_recip28(ONE28 + m28(kc, A)));
@@ -1248,6 +1255,14 @@ void p8_render(int32_t *out, int n) {
           env_tick(&v->fenv, &E.D.fil);
         }
         v->vca_sm = v->cv_amp = 0;
+        continue;
+      }
+      if (v->aenv.st == E_IDLE && !v->gate && v->steal <= 0 && absi(v->rbp) + absi(v->rlp) < P8_QUIET_RING && v->cv_as < P8_QUIET_CV &&
+          v->vca_sm < P8_QUIET_CV && v->cv_amp < P8_QUIET_CV) {
+        /* released, and its VCA too low to reach the 16-bit output (under half a bit, for any filter level): the
+         * audio waits; the VCA ring (1.2 Hz, seconds) runs on at the control rate until the voice is idle */
+        v->vca_sm = v->cv_amp = v->cv_as = 0;
+        voice_control(v, i);
         continue;
       }
       int32_t g0 = 32768, gstep = 0;

@@ -77,6 +77,21 @@ BENCH_XIP static uint32_t bm_rom_x(uint32_t n) {
   }
   return s;
 }
+static uint32_t bm_big[8192]; /* 32 KiB: data-cache size by stride */
+#define BM_SPAN(kib) \
+  BENCH_XIP static uint32_t bm_span##kib(uint32_t n) { \
+    uint32_t s = 0, j = 0; \
+    for (uint32_t i = 0; i < n; i++) { \
+      s += bm_big[j]; \
+      j = (j + 8u + (s & 0u)) & ((kib)*256u - 1u); /* a new 32-byte line each read */ \
+    } \
+    return s; \
+  }
+BM_SPAN(2)
+BM_SPAN(4)
+BM_SPAN(8)
+BM_SPAN(16)
+BM_SPAN(32)
 static volatile uint32_t bm_sink;
 static void bench_micro_one(const char *name, uint32_t (*fn)(uint32_t)) {
   const uint32_t n = 2000;
@@ -100,4 +115,9 @@ static void bench_micro(void) {
   bench_micro_one("mul64-xip", bm_mul_x), bench_micro_one("mul64-ram", bm_mul_r);
   bench_micro_one("ramtab-xip", bm_ram_x), bench_micro_one("ramtab-ram", bm_ram_r);
   bench_micro_one("romtab-xip", bm_rom_x);
+  for (int i = 0; i < 8192; i++) {
+    bm_big[i] = (uint32_t)i;
+  }
+  bench_micro_one("lines-2k", bm_span2), bench_micro_one("lines-4k", bm_span4), bench_micro_one("lines-8k", bm_span8);
+  bench_micro_one("lines-16k", bm_span16), bench_micro_one("lines-32k", bm_span32);
 }

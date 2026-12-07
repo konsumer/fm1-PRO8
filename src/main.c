@@ -133,14 +133,31 @@ static void publish_settings(void) {
 }
 
 /* ---------------------------------------------------------------- audio() */
-static volatile uint32_t cpu_load; /* % of the block's time, peak-held */
+/* audio()'s share of the time, % x 10, since loop() last took it (cpu_take): the mean and the worst block */
+static volatile uint32_t cpu_sum, cpu_n, cpu_peak, cpu_take;
+static int cpu_avg, cpu_pk; /* loop(): the last half second's */
+#if P8_PROF
+enum { PR_FX = P8_PR_N,
+       PR_N };
+static volatile uint32_t prof_sum[PR_N], prof_frames; /* ticks() per section, frames, since cpu_take */
+static int prof_pc[PR_N];
+#endif
 static volatile uint32_t ext_bpm100;
 static int32_t mono_buf[256], st_buf[512];
 
 void audio(int32_t *out, uint32_t frames) {
   static uint32_t seen = ~0u, pv = ~0u, fv = ~0u, sv = ~0u;
   static int32_t level = 1 << 14;
-  uint32_t t0 = micros();
+  const uint32_t t0 = ticks();
+  if (cpu_take) { /* loop() has read the meter: start the next half second */
+    cpu_take = 0, cpu_sum = cpu_n = cpu_peak = 0;
+#if P8_PROF
+    for (int k = 0; k < PR_N; k++) {
+      prof_sum[k] = 0;
+    }
+    prof_frames = 0;
+#endif
+  }
   uint32_t s = sh.seq;
   if (!(s & 1) && s != seen) { /* loop() is not half-way through writing it */
     seen = s;
@@ -192,7 +209,17 @@ void audio(int32_t *out, uint32_t frames) {
   for (uint32_t o = 0; o < frames; o += 256) {
     int n = frames - o > 256 ? 256 : (int)(frames - o);
     p8_render(mono_buf, n);
+#if P8_PROF
+    const uint32_t fx0 = ticks();
     p8fx_process(mono_buf, st_buf, n);
+    prof_sum[PR_FX] += ticks() - fx0;
+    for (int k = 0; k < P8_PR_N; k++) {
+      prof_sum[k] += p8_prof[k];
+    }
+    prof_frames += n;
+#else
+    p8fx_process(mono_buf, st_buf, n);
+#endif
     for (int i = 0; i < 2 * n; i++) {
       int32_t y = (int32_t)(((int64_t)st_buf[i] * level) >> 14);
       out[2 * o + i] += y < -32767 ? -32767 : y > 32767 ? 32767
@@ -205,8 +232,13 @@ void audio(int32_t *out, uint32_t frames) {
     out[i] += in[i];
   }
 #endif
-  uint32_t load = (micros() - t0) * 100 / (frames * 1000000u / SAMPLE_RATE + 1);
-  cpu_load = load > cpu_load ? load : cpu_load - (cpu_load > 0);
+  /* 44.1 kHz: a frame is 544.2 ticks() */
+  const uint32_t used = ticks() - t0, avail = frames * 5442 / 10;
+  const uint32_t load = avail ? (uint32_t)((uint64_t)used * 1000 / avail) : 0;
+  cpu_sum += load, cpu_n++;
+  if (load > cpu_peak) {
+    cpu_peak = load;
+  }
 }
 
 /* ---------------------------------------------------------------- the patch: fields, CCs */
@@ -737,23 +769,50 @@ static void draw_focus(void) {
   }
 }
 static void draw_status(void) {
-  static const char *const VOICE_LABEL[] = {"POLY", "MONO"};
-  char s[12];
   rect(0, 142, SCREEN_W, 16, BLACK);
   int x = 6;
+#if !P8_PROF
+  static const char *const VOICE_LABEL[] = {"POLY", "MONO"};
+  char s[12];
   int arp_on = store.g[G_ARPMODE] > 0 || (store.g[G_ARPMODE] < 0 && patch[149]);
   x = text(x, 142, arp_on ? "ARP" : "arp", arp_on ? RGB(255, 100, 170) : DARK, FONT_SMALL) + 8;
   x = text(x, 142, patch[71] ? "UNI" : "uni", patch[71] ? RGB(255, 220, 70) : DARK, FONT_SMALL) + 8;
   x = text(x, 142, VOICE_LABEL[store.g[G_MONO]], DIM, FONT_SMALL) + 8;
   s[0] = 'O', s[1] = store.g[G_OCT] < 0 ? '-' : '+', s[2] = (char)('0' + (store.g[G_OCT] < 0 ? -store.g[G_OCT] : store.g[G_OCT])), s[3] = 0;
   x = text(x, 142, s, DIM, FONT_SMALL) + 8;
-  format_int(s, (int32_t)cpu_load);
-  int n = 0;
-  while (s[n]) {
-    n++;
+#endif
+  { /* the mean / the worst block, over the last half second */
+    char c[16];
+    format_int(c, cpu_avg);
+    int n = 0;
+    while (c[n]) {
+      n++;
+    }
+    c[n++] = '/';
+    format_int(c + n, cpu_pk);
+    while (c[n]) {
+      n++;
+    }
+    c[n] = '%', c[n + 1] = 0;
+    text(SCREEN_W - 6 - text_width(c, FONT_SMALL), 142, c, cpu_pk > 85 ? RGB(255, 80, 80) : DARK, FONT_SMALL);
   }
-  s[n] = '%', s[n + 1] = 0;
-  text(SCREEN_W - 6 - text_width(s, FONT_SMALL), 142, s, cpu_load > 85 ? RGB(255, 80, 80) : DARK, FONT_SMALL);
+#if P8_PROF /* control, oscillators, VCF, VCA, FX: % of the time, in place of the labels */
+  {
+    static const char L[PR_N] = {'K', 'O', 'F', 'A', 'X'};
+    char t[40];
+    int n = 0;
+    for (int k = 0; k < PR_N; k++) {
+      t[n++] = L[k];
+      format_int(t + n, prof_pc[k]);
+      while (t[n]) {
+        n++;
+      }
+      t[n++] = ' ';
+    }
+    t[n - 1] = 0;
+    text(x, 142, t, DIM, FONT_SMALL);
+  }
+#endif
   (void)x;
 }
 static void draw_col(int k) {
@@ -1090,8 +1149,16 @@ void loop(void) {
     dirty |= D_FOCUS;
   }
   static uint32_t status_at;
-  if (millis() - status_at > 500) { /* the CPU load */
+  if (millis() - status_at > 500 && cpu_n && !cpu_take) { /* the CPU load */
     status_at = millis();
+    cpu_avg = (int)(cpu_sum / cpu_n / 10), cpu_pk = (int)(cpu_peak / 10);
+#if P8_PROF
+    const uint32_t budget = prof_frames * 544u; /* ticks() per frame: 24 MHz / 44.1 kHz */
+    for (int k = 0; k < PR_N; k++) {
+      prof_pc[k] = budget ? (int)((uint64_t)prof_sum[k] * 100u / budget) : 0;
+    }
+#endif
+    cpu_take = 1;
     dirty |= D_STATUS;
   }
   redraw();

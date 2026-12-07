@@ -30,3 +30,11 @@ void p8_set_arp(int mode, int oct, int div); /* mode -1 = the patch's, 0 off, 1.
 void p8_set_lfo_sync(int on, int div);       /* div 0..10 */
 int p8_active_voices(void);
 uint32_t p8_voice_bits(void); /* bit v: voice v gated */
+#if P8_PROF /* firmware.json "cflags" -DP8_PROF=1: where audio()'s time goes, in ticks() */
+enum { P8_PR_CTRL, /* modulation, envelopes, coefficients, output filters */
+       P8_PR_OSC,  /* oscillators, poly-mod, mixer, noise */
+       P8_PR_VCF,
+       P8_PR_VCA,
+       P8_PR_N };
+extern uint32_t p8_prof[P8_PR_N]; /* this block's, added up */
+#endif

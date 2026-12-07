@@ -38,6 +38,7 @@ void audio(int32_t *out, uint32_t frames);
 #define SAMPLE_RATE 44100u
 uint32_t millis(void); /* ms since power-on */
 uint32_t micros(void); /* us, wraps every ~179 s: use differences */
+uint32_t ticks(void);  /* 24 MHz, for timing code (differences only; the emulator: micros x 24) */
 
 /* ---- keys: 27, bit 0 = F3 .. bit 26 = G5. "pressed" / "released" are for this pass of loop() */
 #define KEY_COUNT 27

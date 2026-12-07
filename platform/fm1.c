@@ -289,6 +289,7 @@ void midi_send(uint8_t status, uint8_t d1, uint8_t d2) {
 /* ---- time */
 uint32_t millis(void) { return fm1_ms; }
 uint32_t micros(void) { return fm1_micros(); }
+uint32_t ticks(void) { return fm1_ticks(); }
 
 /* ---- the panel, as seen by one pass of loop() */
 static uint32_t in_keys, in_kp, in_kr, in_btn, in_bp, in_br, in_master = 512;

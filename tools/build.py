@@ -11,6 +11,7 @@ the app, the update loader, the checks that keep a build from bricking the FM-1,
 """
 
 import argparse
+import fnmatch
 import json
 import os
 import re
@@ -118,7 +119,21 @@ def config():
   c["user_bytes"] = mvpack.USER_SIZE  # M-VAVE's layout (the SDK's flash API takes no other)
   on = {k: bool(opts.get(k, mv if k == "bluetooth" else True)) for k in OPTIONS}
   c["defines"] = [f"-D{OPTIONS[k]}={int(on[k])}" for k in OPTIONS] + [f"-DFOMA_MVAVE={int(mv)}"]
+  cf = c.get("cflags", {})
+  if not isinstance(cf, dict) or not all(isinstance(v, list) and all(isinstance(f, str) for f in v) for v in cf.values()):
+    raise BuildError('firmware.json: "cflags" maps a pattern to a list of flags, as {"src/dsp*.c": ["-O2"]}')
+  c["cflags"] = cf
   return c
+
+
+def cflags(cfg, s):
+  """firmware.json's extra flags for source s (a pattern's flags in order: a later one wins)"""
+  return [f for pat, fl in cfg["cflags"].items() if fnmatch.fnmatch(rel(s), pat) for f in fl]
+
+
+def cdefines(cfg):
+  """the -D / -U among firmware.json's cflags, for the emulator (one compile for every file)"""
+  return list(dict.fromkeys(f for fl in cfg["cflags"].values() for f in fl if f[:2] in ("-D", "-U")))
 
 
 # ---- the emulator: the same code against platform/web.c, as WebAssembly
@@ -140,6 +155,7 @@ def build_wasm(cfg):
       f'-DAPP_NAME="{cfg["name"]}"',
       f'-DAPP_VER="{cfg["version"]}"',
       *cfg["defines"],
+      *cdefines(cfg),
       "-Wl,--no-entry",
       "-Wl,-z,stack-size=1048576",
       "-o",
@@ -216,7 +232,7 @@ def build_app(cfg):
     cmds.append(("cc", "-c", s, "-o", objs[-1]))
   for s in [PLAT / "fm1.c", *sources()]:
     objs.append(FW / (("platform_" if s.parent == PLAT else "app_") + s.stem + ".o"))
-    cmds.append(("cc", *flags, "-c", s, "-o", objs[-1]))
+    cmds.append(("cc", *flags, *cflags(cfg, s), "-c", s, "-o", objs[-1]))
   tc_all(*cmds)
   elf = FW / "firmware.elf"
   try:
@@ -396,7 +412,7 @@ def build_mvave(cfg):
   objs, cmds = [], []
   for i, (s, inc) in enumerate(units):
     objs.append(out / f"{i}_{s.stem}.o")
-    cmds.append(("cc", *common, *inc, "-c", s, "-o", objs[-1]))
+    cmds.append(("cc", *common, *inc, *cflags(cfg, s), "-c", s, "-o", objs[-1]))
   tc_all(*cmds)
   ld = (MV / "sdk/config/linker.ld.in").read_text()
   ld = ld.replace("@SBC_DECODER@", "sbc_decoder\n").replace("@ACL_TX_EXTRA@", " + 1024").replace("@ACL_RX_EXTRA@", " + 4096")

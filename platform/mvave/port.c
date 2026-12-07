@@ -33,6 +33,7 @@ typedef struct { /* as gfx.c */
 #define TICKS_PER_US (MV_TICK_HZ / 1000000u)
 uint32_t millis(void) { return mv_millis(); }
 uint32_t micros(void) { return mv_ticks() / TICKS_PER_US; }
+uint32_t ticks(void) { return mv_ticks() * (24000000u / MV_TICK_HZ); }
 
 #if FOMA_MIDI_CLOCK
 #define CLOCK_MUL ((uint64_t)44100u * 4294967296u / 1000000u) /* micros -> frames */

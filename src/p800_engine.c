@@ -981,7 +981,21 @@ static int voice_control(voice_t *v, int i) {
 }
 
 /* the audio part of tick_voice, n samples added to out */
+#if P8_PROF
+uint32_t p8_prof[P8_PR_N];
+#define PROF_LAP(k)              \
+  do {                           \
+    const uint32_t t_ = ticks(); \
+    p8_prof[k] += t_ - tp;       \
+    tp = t_;                     \
+  } while (0)
+#else
+#define PROF_LAP(k)
+#endif
 static void voice_audio(voice_t *v, int i, int32_t *out, int n, int32_t g0, int32_t gstep) {
+#if P8_PROF
+  uint32_t tp = ticks();
+#endif
   const p8_patch *P = &E.P;
   const derived_t *D = &E.D;
   const int saw_a = P->s[S_SAW_A], tri_a = P->s[S_TRI_A], sqr_a = P->s[S_SQR_A];
@@ -1039,7 +1053,8 @@ static void voice_audio(voice_t *v, int i, int32_t *out, int n, int32_t g0, int3
       x += m28(D->noise_amp, v->nz);
     }
     x += m22(HISS_Q22, vrnd22(v)); /* VCO / mixer hiss and the circuit noise that starts self-oscillation */
-    if (pmfl) {                    /* osc B -> cutoff at audio rate: the coefficients follow every sample */
+    PROF_LAP(P8_PR_OSC);
+    if (pmfl) { /* osc B -> cutoff at audio rate: the coefficients follow every sample */
       filt_coefs(v, i, v->oct + m16(pm_src(v->bph, v->db, PMF_DC_Q16, PMF_AC_Q16, PMF_SQ_Q16), D->pmf_amt));
     }
     /* ---- V3320 grey-box: 4 OTA-C poles; resonance OTA fed from OUT4 against OUT2 through C1 (QCOMP) */
@@ -1090,6 +1105,7 @@ static void voice_audio(voice_t *v, int i, int32_t *out, int n, int32_t g0, int3
       int32_t vv = m28(fb - v->spost, GB_GH), o = vv + v->spost;
       v->spost = o + vv, v->sfb = fb - o;
     }
+    PROF_LAP(P8_PR_VCF);
     /* VCA: env -> firmware smoothing -> S&H RC -> AMP CV slew (RC bridged by diodes) -> ring */
     v->vca_sm += m30(ae_t - v->vca_sm, VCA_C);
     v->cv_amp += m30(v->vca_sm - v->cv_amp, CV_RC_C);
@@ -1113,6 +1129,7 @@ static void voice_audio(voice_t *v, int i, int32_t *out, int n, int32_t g0, int3
       vca = m15(vca, sg);
     }
     out[s] += m30(y, vca);
+    PROF_LAP(P8_PR_VCA);
   }
 }
 
@@ -1200,6 +1217,12 @@ static void shared(void) {
 }
 
 void p8_render(int32_t *out, int n) {
+#if P8_PROF
+  const uint32_t t0 = ticks();
+  for (int k = 0; k < P8_PR_N; k++) {
+    p8_prof[k] = 0;
+  }
+#endif
   if (!E.has_patch) {
     for (int s = 0; s < n; s++) {
       out[s] = 0;
@@ -1253,6 +1276,9 @@ void p8_render(int32_t *out, int n) {
       out[o + s] = m30(lo, OUT_GAIN_Q30) >> 7; /* Q22 -> Q15 */
     }
   }
+#if P8_PROF
+  p8_prof[P8_PR_CTRL] = ticks() - t0 - p8_prof[P8_PR_OSC] - p8_prof[P8_PR_VCF] - p8_prof[P8_PR_VCA];
+#endif
 }
 
 /* ---------------------------------------------------------------- settings */

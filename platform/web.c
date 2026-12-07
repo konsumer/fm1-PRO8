@@ -45,6 +45,7 @@ const int32_t *bt_audio_in(void) { return 0; }
 
 uint32_t millis(void) { return now_ms; }
 uint32_t micros(void) { return now_us; }
+uint32_t ticks(void) { return now_us * 24u; }
 
 /* ---- the panel: the page sets what is held; loop() sees it as the FM-1 shows it */
 static uint32_t web_k, web_b, web_master_v = 700;

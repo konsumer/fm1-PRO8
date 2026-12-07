@@ -990,16 +990,18 @@ static int voice_control(voice_t *v, int i) {
 #define P8_QUIET_RING 40000
 #if P8_PROF
 uint32_t p8_prof[P8_PR_N];
+static uint32_t p8_prof1[P8_PR_N]; /* (the second core's, not reported) */
 #define PROF_LAP(k)              \
   do {                           \
     const uint32_t t_ = ticks(); \
-    p8_prof[k] += t_ - tp;       \
+    pr[k] += t_ - tp;            \
     tp = t_;                     \
   } while (0)
 #else
 #define PROF_LAP(k)
 #endif
-static void voice_audio(voice_t *v, int i, int32_t *out, int n, int32_t g0, int32_t gstep) {
+static void voice_audio(voice_t *v, int i, int32_t *out, int n, int32_t g0, int32_t gstep, uint32_t *pr) {
+  (void)pr;
 #if P8_PROF
   uint32_t tp = ticks();
 #endif
@@ -1223,6 +1225,65 @@ static void shared(void) {
   E.ticks++;
 }
 
+/* A control block's voices on one core or two: core 0 decides, in voice order, what each voice does (idle, quiet,
+ * a steal's restart: those use the shared random numbers and the last pitch), then each core runs its half into its
+ * own mix, and core 0 adds the two. Voices touch only their own state: the same output as one pass */
+enum { VA_SKIP,
+       VA_FENV,
+       VA_QUIET,
+       VA_RUN };
+static struct {
+  uint8_t act[P8_NV];
+  int32_t g0[P8_NV], gstep[P8_NV];
+  int32_t mix[2][P8_CR];
+  int v1; /* core 1 runs voices v1.. */
+} RV;
+
+static void runVoices(uint32_t k) {
+  int32_t *mix = RV.mix[k];
+  for (int s = 0; s < P8_CR; s++) {
+    mix[s] = 0;
+  }
+#if P8_PROF
+  uint32_t *pr = k ? p8_prof1 : p8_prof;
+#else
+  uint32_t *pr = 0;
+#endif
+  for (int i = k ? RV.v1 : 0; i < (k ? P8_NV : RV.v1); i++) {
+    voice_t *v = &E.V[i];
+    switch (RV.act[i]) {
+      case VA_FENV: /* a silent voice's filter envelope keeps running */
+        env_tick(&v->fenv, &E.D.fil);
+        break;
+      case VA_QUIET:
+        voice_control(v, i);
+        break;
+      case VA_RUN:
+        voice_control(v, i);
+        voice_audio(v, i, mix, P8_CR, RV.g0[i], RV.gstep[i], pr);
+        break;
+    }
+  }
+}
+
+#if defined(FOMA_SECOND_CORE) && FOMA_SECOND_CORE
+static int twoCores(void (*fn)(uint32_t)) { /* fn(1) on the second core while this one does fn(0) */
+  if (!core2_run(fn, 1)) {
+    return 0;
+  }
+  fn(0);
+  if (core2_wait() < 0) {
+    fn(1); /* (it stopped for good: a misread, a fault) */
+  }
+  return 1;
+}
+#else
+static int twoCores(void (*fn)(uint32_t)) {
+  (void)fn;
+  return 0;
+}
+#endif
+
 void p8_render(int32_t *out, int n) {
 #if P8_PROF
   const uint32_t t0 = ticks();
@@ -1236,23 +1297,21 @@ void p8_render(int32_t *out, int n) {
     }
     return;
   }
-  int32_t mix[P8_CR];
   for (int o = 0; o < n; o += P8_CR) {
     shared();
-    for (int s = 0; s < P8_CR; s++) {
-      mix[s] = 0;
-    }
     const int N = pool();
+    int busy = 0;
     for (int i = 0; i < P8_NV; i++) {
       voice_t *v = &E.V[i];
+      RV.act[i] = VA_SKIP;
       int in_pool = i < N && (E.mask >> i & 1);
       int ringing = i >= N && (v->gate || v->aenv.st != E_IDLE || v->steal > 0);
       if (!in_pool && !ringing) {
         continue;
       }
       if (v->aenv.st == E_IDLE && !v->gate && v->steal <= 0 && absi(v->rbp) + absi(v->rlp) < 1074 && v->cv_as < 1074) {
-        if (v->fenv.st != E_IDLE) { /* a silent voice's filter envelope keeps running */
-          env_tick(&v->fenv, &E.D.fil);
+        if (v->fenv.st != E_IDLE) {
+          RV.act[i] = VA_FENV;
         }
         v->vca_sm = v->cv_amp = 0;
         continue;
@@ -1262,7 +1321,7 @@ void p8_render(int32_t *out, int n) {
         /* released, and its VCA too low to reach the 16-bit output (under half a bit, for any filter level): the
          * audio waits; the VCA ring (1.2 Hz, seconds) runs on at the control rate until the voice is idle */
         v->vca_sm = v->cv_amp = v->cv_as = 0;
-        voice_control(v, i);
+        RV.act[i] = VA_QUIET;
         continue;
       }
       int32_t g0 = 32768, gstep = 0;
@@ -1279,11 +1338,24 @@ void p8_render(int32_t *out, int n) {
           v->steal -= P8_CR;
         }
       }
-      voice_control(v, i);
-      voice_audio(v, i, mix, P8_CR, g0, gstep);
+      RV.act[i] = VA_RUN, RV.g0[i] = g0, RV.gstep[i] = gstep;
+      busy++;
+    }
+    /* core 1: the upper voices, about half the running ones */
+    int half = (busy + 1) / 2, v1 = 0;
+    while (v1 < P8_NV && half > 0) {
+      half -= RV.act[v1++] == VA_RUN;
+    }
+    RV.v1 = v1;
+    int two = 0;
+    for (int i = v1; i < P8_NV; i++) {
+      two |= RV.act[i] != VA_SKIP;
+    }
+    if (!two || !twoCores(runVoices)) {
+      runVoices(0), runVoices(1);
     }
     for (int s = 0; s < P8_CR; s++) { /* DC block, output one-pole, calibrated level */
-      int32_t x = mix[s];
+      int32_t x = RV.mix[0][s] + RV.mix[1][s];
       int32_t y = m30(OUT_HPA, E.hp_y + x - E.hp_x);
       E.hp_x = x, E.hp_y = y;
       int32_t lo = m30(OUT_LP_B, y + E.lp1_x) - m30(OUT_LP_A, E.lp1_y);

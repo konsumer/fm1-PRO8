@@ -47,6 +47,15 @@ uint32_t millis(void) { return now_ms; }
 uint32_t micros(void) { return now_us; }
 uint32_t ticks(void) { return now_us * 24u; }
 
+#if FOMA_SECOND_CORE
+int core2_run(void (*fn)(uint32_t), uint32_t arg) { /* one core here: run it yourself */
+  (void)fn, (void)arg;
+  return 0;
+}
+int core2_wait(void) { return -1; }
+int core2_state(void) { return 0; }
+#endif
+
 /* ---- the panel: the page sets what is held; loop() sees it as the FM-1 shows it */
 static uint32_t web_k, web_b, web_master_v = 700;
 static int32_t web_e[ENC_COUNT];

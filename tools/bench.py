@@ -127,7 +127,7 @@ def pct(v):
 
 def report(heads, results):
   names = list(results)
-  tests = [t for t in next(iter(MICRO.values()), {})]
+  tests = list(dict.fromkeys(t for m in MICRO.values() for t in m))  # every variant's, in order
   if tests:
     print("\ncycles a step (360 MHz)  " + "  ".join(f"{n:>8}" for n in names))
     for t in tests:

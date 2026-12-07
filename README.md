@@ -31,7 +31,8 @@ MIDI in: notes, bend, pressure, mod wheel, sustain, program change (0-99 A, 100-
 and clock (MIDI > CLOCK EXT). Knob moves are sent out as the same CCs (MIDI > CC OUT).
 
 The screen shows the CPU load over the last half second, mean / worst block. Over 100 % the sound breaks up: lower
-UNISON > VOICES.
+UNISON > VOICES. The voices run on both of the chip's cores (foma's `second_core`), half on each; an FM-1 whose
+second core misreads falls back to one.
 
 Try it in the browser, and install it on the FM-1 from Chrome or Edge: <https://konsumer.github.io/fm1-PRO8/>
 
@@ -46,7 +47,8 @@ Only Docker is needed:
 
 To see where the time goes, build with `"cflags": {"src/*.c": ["-DP8_PROF=1"]}` in firmware.json: the status line
 then shows each part's share of the time (K control (modulation, envelopes, coefficients, output
-filters), O oscillators, mixer and noise, F VCF, A VCA, X effects).
+filters), O oscillators, mixer and noise, F VCF, A VCA (O, F and A: the first core's voices), X effects).
+`tools/bench.py` builds a test firmware that plays every patch and reports the load over USB MIDI.
 
 The firmware is in `src/`; what it can call is in [platform/fm1.h](platform/fm1.h). Name, version and package
 identity: [firmware.json](firmware.json). The rules of the chip (no floats, keep `audio()` short, ...) are in

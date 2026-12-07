@@ -5,6 +5,7 @@
   "options": {
     "usb_audio": true,
     "trs_midi": true,
-    "midi_clock": true
+    "midi_clock": true,
+    "second_core": true
   }
 }

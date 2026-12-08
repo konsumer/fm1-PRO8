@@ -803,7 +803,29 @@ static inline int32_t pm_src(uint32_t ph, uint32_t duty, int32_t dc, int32_t ac,
   return y;
 }
 
-static void filt_coefs(voice_t *v, int i, int32_t oct) {
+#ifndef P8_PMF_TABLE
+#define P8_PMF_TABLE 1
+#endif
+/* The pole's leak gain, its TPT gain and the loop-gain slope are functions of the cutoff (lwc) alone: poly-mod to the
+ * filter (the coefficients every sample) reads them from a table of 64 points an octave, linear between them. Against
+ * the formulas: under 2e-5 relative, 0.03 cent in the pole frequency (issue #4). -DP8_PMF_TABLE=0: the formulas */
+#define FC_SH 10
+#define FC_N (((L2_WC_MAX - L2_WC_MIN) >> FC_SH) + 2)
+static int32_t FC[FC_N][3]; /* ain, Gl, ks: Q28 */
+static void fc_point(int32_t lwc, int32_t *ain, int32_t *Gl, int32_t *ks) {
+  int32_t e = (int32_t)p8_exp2(L2_LEAK - lwc + (28 << 16)); /* leak / wc, Q28 */
+  *ain = p8_recip28(ONE28 + e);                             /* DC gain of a leaky pole */
+  int32_t lf = lwc - L2_SR + (int32_t)(((int64_t)e * 94548) >> 28);
+  lf = lf > L2_045 ? L2_045 : lf;
+  *Gl = lerp_t(TPT_T, (lf - TPT_L0 * 65536) >> 3) >> 2;
+  *ks = (int32_t)p8_exp2(m16(KSLOPE_Q16, lwc - L2_1000) + (28 << 16)); /* loop gain ~ (wc / 1 kHz)^KSLOPE */
+}
+static void fc_init(void) {
+  for (int n = 0; n < FC_N; n++) {
+    fc_point(L2_WC_MIN + (n << FC_SH), &FC[n][0], &FC[n][1], &FC[n][2]);
+  }
+}
+static void filt_coefs(voice_t *v, int i, int32_t oct, int table) {
   /* V3320 knob -> pole frequency as measured (compression included); the summed CV acts in the uncompressed domain */
   int32_t lwc = oct == 0 ? E.D.lwk_wlu + warp_l2(WARP_T, E.D.lu) : E.D.lwk_wlu + warp_l2(WARP_T, E.D.lu + oct);
   if (E.u_vx > 0) {
@@ -814,11 +836,16 @@ static void filt_coefs(voice_t *v, int i, int32_t oct) {
     lwc += m16(E.u_vint, VOICE_CUTOFF_L2[k] + m16(VOICE_CSLOPE_Q16[k], lwc - L2_1000));
   }
   lwc = clampi(lwc, L2_WC_MIN, L2_WC_MAX);
-  int32_t e = (int32_t)p8_exp2(L2_LEAK - lwc + (28 << 16)); /* leak / wc, Q28 */
-  int32_t ain = p8_recip28(ONE28 + e);                      /* DC gain of a leaky pole */
-  int32_t lf = lwc - L2_SR + (int32_t)(((int64_t)e * 94548) >> 28);
-  lf = lf > L2_045 ? L2_045 : lf;
-  int32_t Gl = lerp_t(TPT_T, (lf - TPT_L0 * 65536) >> 3) >> 2;
+  int32_t ain, Gl, ks;
+  if (table) {
+    const int32_t p = lwc - L2_WC_MIN, n = p >> FC_SH, f = p & ((1 << FC_SH) - 1);
+    const int32_t *c0 = FC[n], *c1 = FC[n + 1];
+    ain = c0[0] + (int32_t)(((int64_t)(c1[0] - c0[0]) * f) >> FC_SH);
+    Gl = c0[1] + (int32_t)(((int64_t)(c1[1] - c0[1]) * f) >> FC_SH);
+    ks = c0[2] + (int32_t)(((int64_t)(c1[2] - c0[2]) * f) >> FC_SH);
+  } else {
+    fc_point(lwc, &ain, &Gl, &ks);
+  }
   int32_t lq = lwc + L2_RQ - L2_SR;
   lq = lq > L2_042 ? L2_042 : lq;
   int32_t Gq = lerp_t(TPT_T, (lq - TPT_L0 * 65536) >> 3) >> 2;
@@ -826,7 +853,6 @@ static void filt_coefs(voice_t *v, int i, int32_t oct) {
   v->Gl = Gl, v->H1 = ONE28 - Gl, v->G = G, v->ain = ain, v->Gq = Gq, v->G2 = G2, v->G3 = m28(G2, G);
   v->A = m28(G2, G2) - m28(GB_RHF_Q28, G2) - m28(GB_RR_Q28, m28(Gq, G2));
   int32_t vm = E.u_vint > 0 ? ONE28 + m16(E.u_vint, VOICE_RES_K_Q28[i % 8]) : ONE28;
-  int32_t ks = (int32_t)p8_exp2(m16(KSLOPE_Q16, lwc - L2_1000) + (28 << 16)); /* loop gain ~ (wc / 1 kHz)^KSLOPE */
   v->K = m28(m28(E.D.k0, vm), ks);
 }
 
@@ -970,7 +996,7 @@ static int voice_control(voice_t *v, int i) {
     v->cv_ok = 1;
   }
   if (!P->s[S_PM_FILT]) {
-    filt_coefs(v, i, v->oct);
+    filt_coefs(v, i, v->oct, 0);
   }
   /* VCA: velocity, aftertouch, bend -> volume (Q28) */
   int32_t avel = ONE30 - (int32_t)(((int64_t)(32768 - VELPOW_T[v->vel & 127]) * 32768 * PC(C_AMP_VEL)) >> 16);
@@ -1074,7 +1100,7 @@ static void voice_audio(voice_t *v, int i, int32_t *out, int n, int32_t g0, int3
     x += m22(HISS_Q22, vrnd22(v)); /* VCO / mixer hiss and the circuit noise that starts self-oscillation */
     PROF_LAP(P8_PR_OSC);
     if (pmfl) { /* osc B -> cutoff at audio rate: the coefficients follow every sample */
-      filt_coefs(v, i, v->oct + m16(pm_src(v->bph, v->db, PMF_DC_Q16, PMF_AC_Q16, PMF_SQ_Q16), D->pmf_amt));
+      filt_coefs(v, i, v->oct + m16(pm_src(v->bph, v->db, PMF_DC_Q16, PMF_AC_Q16, PMF_SQ_Q16), D->pmf_amt), P8_PMF_TABLE);
     }
     /* ---- V3320 grey-box: 4 OTA-C poles; resonance OTA fed from OUT4 against OUT2 through C1 (QCOMP) */
     const int32_t G = v->G, Gl = v->Gl, H1 = v->H1, Gq = v->Gq, A = v->A, G2 = v->G2;
@@ -1428,6 +1454,7 @@ void p8_init(uint32_t seed) {
   for (uint32_t k = 0; k < sizeof E; k++) {
     ((uint8_t *)&E)[k] = 0;
   }
+  fc_init();
   E.rng = seed ? seed : 12345;
   E.mask = 0xFF, E.nvoices = P8_NV, E.uni_n = P8_NV, E.u_spread = 65536, E.bpm100 = 12000;
   E.last_pitch = -1, E.arp_note = -1, E.arp_off_t = -1, E.arp_ui_mode = -1, E.arp_oct = 1, E.arp_div = 6, E.arp_vel = 100, E.lfo_div = 4;

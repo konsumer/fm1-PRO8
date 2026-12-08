@@ -676,7 +676,7 @@ static void bench_step(void) {
   const uint32_t now = millis();
   const int forced = s >= BANK_N;
   if (s < 0) { /* a pass begins */
-    bench_puts("BEGIN PRO8 K O F A X\n");
+    bench_puts("BEGIN PRO8 " P8_PR_LABELS " X\n");
     bench_micro();
     store.g[G_ARPMODE] = 0, store.g[G_VOICES] = 8, store.g[G_UNI] = 8, store.g[G_POLYUNI] = 0, store.g[G_MONO] = 0;
     publish_settings();

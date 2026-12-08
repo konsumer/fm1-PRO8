@@ -741,7 +741,13 @@ static inline int32_t tri_wave(uint32_t q, uint32_t r, int32_t k1, int32_t k2) {
 }
 /* osc_sample: saw (jump +2 at the wrap), triangle with its trough at 0.5 + skew, pulse whose rising edge comes
  * EDGE_DLY late; returns Q22, advances the phase */
-static inline int32_t osc_sample(uint32_t *ph, uint32_t inc, int saw, int tri, int sqr, uint32_t duty, uint32_t r, int32_t k1, int32_t k2, int *wrapped) {
+/* 1.0 Q22, read at run time: -ONE22 as an immediate lies in the FM-1's chip ROM range */
+int32_t p8_one22 = ONE22;
+static inline uint32_t pulse_edge(uint32_t duty, uint32_t inc) { /* the pulse's rising edge, with its slew */
+  uint64_t e64 = (uint64_t)duty + (uint32_t)m30((int32_t)(inc >> 2), EDGE_K) * 4ull;
+  return e64 > PW_HI ? PW_HI : (uint32_t)e64;
+}
+static inline int32_t osc_sample(uint32_t *ph, uint32_t inc, int saw, int tri, int sqr, uint32_t e, uint32_t r, int32_t k1, int32_t k2, int *wrapped) {
   uint32_t p = *ph;
   int32_t y = 0;
   if (saw) {
@@ -750,10 +756,8 @@ static inline int32_t osc_sample(uint32_t *ph, uint32_t inc, int saw, int tri, i
   if (tri) {
     y += tri_wave(p, r, k1, k2);
   }
-  if (sqr) {
-    uint64_t e64 = (uint64_t)duty + (uint32_t)m30((int32_t)(inc >> 2), EDGE_K) * 4ull;
-    uint32_t e = e64 > PW_HI ? PW_HI : (uint32_t)e64;
-    y += m22(SQR_AMP_Q22, (p < e ? -ONE22 : ONE22) - polyblep(p, inc) + polyblep(p - e, inc));
+  if (sqr) { /* (e: pulse_edge(duty, inc)) */
+    y += m22(SQR_AMP_Q22, (p < e ? -p8_one22 : p8_one22) - polyblep(p, inc) + polyblep(p - e, inc));
   }
   *ph = p + inc;
   *wrapped = *ph < p;
@@ -1016,6 +1020,7 @@ static void voice_audio(voice_t *v, int i, int32_t *out, int n, int32_t g0, int3
   const int32_t ae_t = v->aenv.lv < 0 ? 0 : v->aenv.lv;
   const int ring = v->aenv.st != E_ATTACK;
   int32_t sg = g0; /* steal gain, Q15 */
+  const uint32_t eb = sqr_b ? pulse_edge(v->db, v->inc_b) : 0, ea0 = sqr_a ? pulse_edge(v->da, v->inc_a) : 0;
   for (int s = 0; s < n; s++, sg += gstep) {
     uint32_t inc_a = v->inc_a;
     int32_t pm_ph_b = 0;
@@ -1026,7 +1031,7 @@ static void voice_audio(voice_t *v, int i, int32_t *out, int n, int32_t g0, int3
       inc_a = inc_a > INC_MAX ? INC_MAX : inc_a;
     }
     int wb, wa;
-    int32_t ob = osc_sample(&v->bph, v->inc_b, saw_b, tri_b, sqr_b, v->db, v->rb, v->kb1, v->kb2, &wb);
+    int32_t ob = osc_sample(&v->bph, v->inc_b, saw_b, tri_b, sqr_b, eb, v->rb, v->kb1, v->kb2, &wb);
     int32_t oa;
     if (v->a_pre > 0) {
       oa = wave_a(v, -(v->a_pre >> 1));
@@ -1035,7 +1040,9 @@ static void voice_audio(voice_t *v, int i, int32_t *out, int n, int32_t g0, int3
         v->aph = (uint32_t)-v->a_pre, v->a_pre = 0;
       }
     } else {
-      oa = osc_sample(&v->aph, inc_a, saw_a, tri_a, sqr_a, v->da, v->ra, v->ka1, v->ka2, &wa);
+      const uint32_t ea = !sqr_a ? 0 : pmf ? pulse_edge(v->da, inc_a)
+                                           : ea0; /* (poly-mod moves inc_a every sample) */
+      oa = osc_sample(&v->aph, inc_a, saw_a, tri_a, sqr_a, ea, v->ra, v->ka1, v->ka2, &wa);
     }
     /* osc A goes out one sample late so a sync reset can be band-limited on both sides */
     int32_t oa_out = v->a_prev;

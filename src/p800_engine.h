@@ -37,6 +37,16 @@ enum { P8_PR_CTRL, /* modulation, envelopes, coefficients, output filters */
        P8_PR_OSC,  /* oscillators, poly-mod, mixer, noise */
        P8_PR_VCF,
        P8_PR_VCA,
+#if P8_PROF >= 2 /* -DP8_PROF=2: the effects' parts (in X) */
+       P8_PR_FXC,
+       P8_PR_FXD,
+       P8_PR_FXR,
+       P8_PR_FXR1, /* reverb: set-up, pre-delay, diffusers */
+       P8_PR_FXR2, /* reverb: the 8 lines' taps */
+#define P8_PR_LABELS "K O F A C D R R1 R2"
+#else
+#define P8_PR_LABELS "K O F A"
+#endif
        P8_PR_N };
 extern uint32_t p8_prof[P8_PR_N]; /* this block's, added up */
 #endif

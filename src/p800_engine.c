@@ -985,8 +985,10 @@ static int voice_control(voice_t *v, int i) {
 /* a released voice is quiet below these (Q30): its output (y a vmul / 2^65 in 16-bit steps, |y| <= 2.8 in Q22
  * measured over every patch, 4 assumed, vmul <= 1) stays under half a step: a = cv_as + 0.07 x the ring's state */
 #define P8_QUIET_CV 2048
+/* the resonance solve's passes a sample. One: 7.6 % less load; against two, per 46 ms frame and third-octave band
+ * within 0.46 dB at worst (median 0.001 dB), under what the engine's own match to the PRO-800 resolves (issue #4) */
 #ifndef P8_RES_ITERS
-#define P8_RES_ITERS 2 /* the resonance solve's passes a sample */
+#define P8_RES_ITERS 1
 #endif
 #define P8_QUIET_RING 40000
 #if P8_PROF

@@ -300,6 +300,11 @@ uint32_t ticks(void) { return fm1_ticks(); }
 int core2_run(void (*fn)(uint32_t), uint32_t arg) { return fm1_cpu1_run(fn, arg); }
 int core2_wait(void) { return fm1_cpu1_wait(); }
 int core2_state(void) { return fm1_cpu1_on ? 1 : -(int)fm1_cpu1_gave_up; }
+void core2_misread(uint32_t w[7]) { /* the job it refused: request, then as it read them: done, fn, arg, check; then
+                                     * CPU0's complete and request */
+  w[0] = fm1_cpu1_mb.misread, w[1] = fm1_cpu1_mb.seen[0], w[2] = fm1_cpu1_mb.seen[1], w[3] = fm1_cpu1_mb.seen[2];
+  w[4] = fm1_cpu1_mb.seen[3], w[5] = fm1_cpu1_mb.complete, w[6] = fm1_cpu1_mb.request;
+}
 
 static void core2_start(void) { /* at power-on, before the audio and the timers, interrupts off */
   static const char id[] = APP_NAME APP_VER __DATE__ __TIME__;

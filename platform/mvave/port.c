@@ -42,6 +42,11 @@ int core2_run(void (*fn)(uint32_t), uint32_t arg) { /* one core here: run it you
 }
 int core2_wait(void) { return -1; }
 int core2_state(void) { return 0; }
+void core2_misread(uint32_t w[7]) {
+  for (int i = 0; i < 7; i++) {
+    w[i] = 0;
+  }
+}
 #endif
 
 #if FOMA_MIDI_CLOCK

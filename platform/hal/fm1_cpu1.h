@@ -66,6 +66,7 @@ static struct {
     volatile uint32_t ready __attribute__((aligned(32)));   /* CPU1: it started */
     volatile uint32_t complete, rejected;       /* the last job it finished; the jobs it would not run */
     volatile uint32_t misread, jobs;            /* the last refused, as it read it; how many it ran */
+    volatile uint32_t seen[4];                  /* the refused job as it read it: done, fn, arg, check */
 } fm1_cpu1_mb __attribute__((aligned(32)));
 #define FM1_CPU1_CHECK(fn, arg, request) ((uint32_t)(uintptr_t)(fn) ^ (arg) ^ (request) * 0x9E3779B1u)
 
@@ -129,6 +130,10 @@ void __attribute__((section(".ram_text.fm1_cpu1_main"), noreturn, used, noinline
                 continue;
             }
         }
+        fm1_cpu1_mb.seen[0] = done;
+        fm1_cpu1_mb.seen[1] = (uint32_t)(uintptr_t)fm1_cpu1_mb.fn;
+        fm1_cpu1_mb.seen[2] = fm1_cpu1_mb.arg;
+        fm1_cpu1_mb.seen[3] = fm1_cpu1_mb.check;
         fm1_cpu1_mb.misread = request;
         FM1_CPU1_SYNC();
         fm1_cpu1_mb.rejected++;

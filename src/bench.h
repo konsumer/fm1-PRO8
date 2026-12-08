@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-License-Identifier: GPL-3.0-only */
 /* bench.h: lines of text to the computer over USB MIDI, for tools/bench.py. Two characters a message, as poly
  * pressure on channel 16 (0xAF, c1, c2; c2 0 when the line ends on an odd count), paced to what USB drains (the
  * platform's out queue holds 64 and drops the rest). Call bench_pump() from every loop(). */
@@ -110,6 +110,13 @@ static void bench_core2(void) { /* the second core: up, the same answer, and the
     }
   }
   bench_puts("M core2-state "), bench_int(core2_state() * 100), bench_puts("\n");
+  if (core2_state() == -1) { /* a misread: what it read */
+    uint32_t w[7];
+    core2_misread(w);
+    for (int i = 0; i < 7; i++) {
+      bench_puts("M core2-misread-"), bench_int(i), bench_puts(" "), bench_int((int32_t)w[i]), bench_puts("\n");
+    }
+  }
   bench_puts("M core2-ok "), bench_int((int32_t)ok * 100), bench_puts("\n");
   bench_puts("M core2-bad "), bench_int((int32_t)bad * 100), bench_puts("\n");
   if (ok) {

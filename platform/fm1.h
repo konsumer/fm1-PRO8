@@ -54,6 +54,7 @@ int core2_run(void (*fn)(uint32_t), uint32_t arg); /* 1: the second core runs fn
 int core2_wait(void);                              /* after a 1 from core2_run: 0 once fn(arg) is done; -1: it was dropped, run it yourself */
 int core2_state(void);                             /* 1 running; 0 not there; -1 misread, -2 late, -3 off since an earlier failure, -4 fault,
                                                     * -5 did not start */
+void core2_misread(uint32_t w[7]);                 /* after a -1: the refused job (request; done, fn, arg, check as it read them; complete, request) */
 #endif
 
 /* ---- keys: 27, bit 0 = F3 .. bit 26 = G5. "pressed" / "released" are for this pass of loop() */

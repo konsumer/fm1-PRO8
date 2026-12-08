@@ -10,6 +10,7 @@
  *     (above the FM-1's Nyquist), the 17 kHz output one-pole stays */
 #include "p800_engine.h"
 #include "p800_math.h"
+#include "p800_fx.h"
 #include "fm1.h" /* sine() */
 
 #define STEAL_N 221 /* 5 ms fade of a stolen voice, samples */
@@ -740,7 +741,13 @@ static inline int32_t tri_wave(uint32_t q, uint32_t r, int32_t k1, int32_t k2) {
 }
 /* osc_sample: saw (jump +2 at the wrap), triangle with its trough at 0.5 + skew, pulse whose rising edge comes
  * EDGE_DLY late; returns Q22, advances the phase */
-static inline int32_t osc_sample(uint32_t *ph, uint32_t inc, int saw, int tri, int sqr, uint32_t duty, uint32_t r, int32_t k1, int32_t k2, int *wrapped) {
+/* 1.0 Q22, read at run time: -ONE22 as an immediate lies in the FM-1's chip ROM range */
+int32_t p8_one22 = ONE22;
+static inline uint32_t pulse_edge(uint32_t duty, uint32_t inc) { /* the pulse's rising edge, with its slew */
+  uint64_t e64 = (uint64_t)duty + (uint32_t)m30((int32_t)(inc >> 2), EDGE_K) * 4ull;
+  return e64 > PW_HI ? PW_HI : (uint32_t)e64;
+}
+static inline int32_t osc_sample(uint32_t *ph, uint32_t inc, int saw, int tri, int sqr, uint32_t e, uint32_t r, int32_t k1, int32_t k2, int *wrapped) {
   uint32_t p = *ph;
   int32_t y = 0;
   if (saw) {
@@ -749,10 +756,8 @@ static inline int32_t osc_sample(uint32_t *ph, uint32_t inc, int saw, int tri, i
   if (tri) {
     y += tri_wave(p, r, k1, k2);
   }
-  if (sqr) {
-    uint64_t e64 = (uint64_t)duty + (uint32_t)m30((int32_t)(inc >> 2), EDGE_K) * 4ull;
-    uint32_t e = e64 > PW_HI ? PW_HI : (uint32_t)e64;
-    y += m22(SQR_AMP_Q22, (p < e ? -ONE22 : ONE22) - polyblep(p, inc) + polyblep(p - e, inc));
+  if (sqr) { /* (e: pulse_edge(duty, inc)) */
+    y += m22(SQR_AMP_Q22, (p < e ? -p8_one22 : p8_one22) - polyblep(p, inc) + polyblep(p - e, inc));
   }
   *ph = p + inc;
   *wrapped = *ph < p;
@@ -798,7 +803,29 @@ static inline int32_t pm_src(uint32_t ph, uint32_t duty, int32_t dc, int32_t ac,
   return y;
 }
 
-static void filt_coefs(voice_t *v, int i, int32_t oct) {
+#ifndef P8_PMF_TABLE
+#define P8_PMF_TABLE 1
+#endif
+/* The pole's leak gain, its TPT gain and the loop-gain slope are functions of the cutoff (lwc) alone: poly-mod to the
+ * filter (the coefficients every sample) reads them from a table of 64 points an octave, linear between them. Against
+ * the formulas: under 2e-5 relative, 0.03 cent in the pole frequency (issue #4). -DP8_PMF_TABLE=0: the formulas */
+#define FC_SH 10
+#define FC_N (((L2_WC_MAX - L2_WC_MIN) >> FC_SH) + 2)
+static int32_t FC[FC_N][3]; /* ain, Gl, ks: Q28 */
+static void fc_point(int32_t lwc, int32_t *ain, int32_t *Gl, int32_t *ks) {
+  int32_t e = (int32_t)p8_exp2(L2_LEAK - lwc + (28 << 16)); /* leak / wc, Q28 */
+  *ain = p8_recip28(ONE28 + e);                             /* DC gain of a leaky pole */
+  int32_t lf = lwc - L2_SR + (int32_t)(((int64_t)e * 94548) >> 28);
+  lf = lf > L2_045 ? L2_045 : lf;
+  *Gl = lerp_t(TPT_T, (lf - TPT_L0 * 65536) >> 3) >> 2;
+  *ks = (int32_t)p8_exp2(m16(KSLOPE_Q16, lwc - L2_1000) + (28 << 16)); /* loop gain ~ (wc / 1 kHz)^KSLOPE */
+}
+static void fc_init(void) {
+  for (int n = 0; n < FC_N; n++) {
+    fc_point(L2_WC_MIN + (n << FC_SH), &FC[n][0], &FC[n][1], &FC[n][2]);
+  }
+}
+static void filt_coefs(voice_t *v, int i, int32_t oct, int table) {
   /* V3320 knob -> pole frequency as measured (compression included); the summed CV acts in the uncompressed domain */
   int32_t lwc = oct == 0 ? E.D.lwk_wlu + warp_l2(WARP_T, E.D.lu) : E.D.lwk_wlu + warp_l2(WARP_T, E.D.lu + oct);
   if (E.u_vx > 0) {
@@ -809,11 +836,16 @@ static void filt_coefs(voice_t *v, int i, int32_t oct) {
     lwc += m16(E.u_vint, VOICE_CUTOFF_L2[k] + m16(VOICE_CSLOPE_Q16[k], lwc - L2_1000));
   }
   lwc = clampi(lwc, L2_WC_MIN, L2_WC_MAX);
-  int32_t e = (int32_t)p8_exp2(L2_LEAK - lwc + (28 << 16)); /* leak / wc, Q28 */
-  int32_t ain = p8_recip28(ONE28 + e);                      /* DC gain of a leaky pole */
-  int32_t lf = lwc - L2_SR + (int32_t)(((int64_t)e * 94548) >> 28);
-  lf = lf > L2_045 ? L2_045 : lf;
-  int32_t Gl = lerp_t(TPT_T, (lf - TPT_L0 * 65536) >> 3) >> 2;
+  int32_t ain, Gl, ks;
+  if (table) {
+    const int32_t p = lwc - L2_WC_MIN, n = p >> FC_SH, f = p & ((1 << FC_SH) - 1);
+    const int32_t *c0 = FC[n], *c1 = FC[n + 1];
+    ain = c0[0] + (int32_t)(((int64_t)(c1[0] - c0[0]) * f) >> FC_SH);
+    Gl = c0[1] + (int32_t)(((int64_t)(c1[1] - c0[1]) * f) >> FC_SH);
+    ks = c0[2] + (int32_t)(((int64_t)(c1[2] - c0[2]) * f) >> FC_SH);
+  } else {
+    fc_point(lwc, &ain, &Gl, &ks);
+  }
   int32_t lq = lwc + L2_RQ - L2_SR;
   lq = lq > L2_042 ? L2_042 : lq;
   int32_t Gq = lerp_t(TPT_T, (lq - TPT_L0 * 65536) >> 3) >> 2;
@@ -821,7 +853,6 @@ static void filt_coefs(voice_t *v, int i, int32_t oct) {
   v->Gl = Gl, v->H1 = ONE28 - Gl, v->G = G, v->ain = ain, v->Gq = Gq, v->G2 = G2, v->G3 = m28(G2, G);
   v->A = m28(G2, G2) - m28(GB_RHF_Q28, G2) - m28(GB_RR_Q28, m28(Gq, G2));
   int32_t vm = E.u_vint > 0 ? ONE28 + m16(E.u_vint, VOICE_RES_K_Q28[i % 8]) : ONE28;
-  int32_t ks = (int32_t)p8_exp2(m16(KSLOPE_Q16, lwc - L2_1000) + (28 << 16)); /* loop gain ~ (wc / 1 kHz)^KSLOPE */
   v->K = m28(m28(E.D.k0, vm), ks);
 }
 
@@ -965,7 +996,7 @@ static int voice_control(voice_t *v, int i) {
     v->cv_ok = 1;
   }
   if (!P->s[S_PM_FILT]) {
-    filt_coefs(v, i, v->oct);
+    filt_coefs(v, i, v->oct, 0);
   }
   /* VCA: velocity, aftertouch, bend -> volume (Q28) */
   int32_t avel = ONE30 - (int32_t)(((int64_t)(32768 - VELPOW_T[v->vel & 127]) * 32768 * PC(C_AMP_VEL)) >> 16);
@@ -981,7 +1012,32 @@ static int voice_control(voice_t *v, int i) {
 }
 
 /* the audio part of tick_voice, n samples added to out */
-static void voice_audio(voice_t *v, int i, int32_t *out, int n, int32_t g0, int32_t gstep) {
+/* a released voice is quiet below these (Q30): its output (y a vmul / 2^65 in 16-bit steps, |y| <= 2.8 in Q22
+ * measured over every patch, 4 assumed, vmul <= 1) stays under half a step: a = cv_as + 0.07 x the ring's state */
+#define P8_QUIET_CV 2048
+/* the resonance solve's passes a sample. One: 7.6 % less load; against two, per 46 ms frame and third-octave band
+ * within 0.46 dB at worst (median 0.001 dB), under what the engine's own match to the PRO-800 resolves (issue #4) */
+#ifndef P8_RES_ITERS
+#define P8_RES_ITERS 1
+#endif
+#define P8_QUIET_RING 40000
+#if P8_PROF
+uint32_t p8_prof[P8_PR_N];
+static uint32_t p8_prof1[P8_PR_N]; /* (the second core's, not reported) */
+#define PROF_LAP(k)              \
+  do {                           \
+    const uint32_t t_ = ticks(); \
+    pr[k] += t_ - tp;            \
+    tp = t_;                     \
+  } while (0)
+#else
+#define PROF_LAP(k)
+#endif
+static void voice_audio(voice_t *v, int i, int32_t *out, int n, int32_t g0, int32_t gstep, uint32_t *pr) {
+  (void)pr;
+#if P8_PROF
+  uint32_t tp = ticks();
+#endif
   const p8_patch *P = &E.P;
   const derived_t *D = &E.D;
   const int saw_a = P->s[S_SAW_A], tri_a = P->s[S_TRI_A], sqr_a = P->s[S_SQR_A];
@@ -990,6 +1046,7 @@ static void voice_audio(voice_t *v, int i, int32_t *out, int n, int32_t g0, int3
   const int32_t ae_t = v->aenv.lv < 0 ? 0 : v->aenv.lv;
   const int ring = v->aenv.st != E_ATTACK;
   int32_t sg = g0; /* steal gain, Q15 */
+  const uint32_t eb = sqr_b ? pulse_edge(v->db, v->inc_b) : 0, ea0 = sqr_a ? pulse_edge(v->da, v->inc_a) : 0;
   for (int s = 0; s < n; s++, sg += gstep) {
     uint32_t inc_a = v->inc_a;
     int32_t pm_ph_b = 0;
@@ -1000,7 +1057,7 @@ static void voice_audio(voice_t *v, int i, int32_t *out, int n, int32_t g0, int3
       inc_a = inc_a > INC_MAX ? INC_MAX : inc_a;
     }
     int wb, wa;
-    int32_t ob = osc_sample(&v->bph, v->inc_b, saw_b, tri_b, sqr_b, v->db, v->rb, v->kb1, v->kb2, &wb);
+    int32_t ob = osc_sample(&v->bph, v->inc_b, saw_b, tri_b, sqr_b, eb, v->rb, v->kb1, v->kb2, &wb);
     int32_t oa;
     if (v->a_pre > 0) {
       oa = wave_a(v, -(v->a_pre >> 1));
@@ -1009,7 +1066,9 @@ static void voice_audio(voice_t *v, int i, int32_t *out, int n, int32_t g0, int3
         v->aph = (uint32_t)-v->a_pre, v->a_pre = 0;
       }
     } else {
-      oa = osc_sample(&v->aph, inc_a, saw_a, tri_a, sqr_a, v->da, v->ra, v->ka1, v->ka2, &wa);
+      const uint32_t ea = !sqr_a ? 0 : pmf ? pulse_edge(v->da, inc_a)
+                                           : ea0; /* (poly-mod moves inc_a every sample) */
+      oa = osc_sample(&v->aph, inc_a, saw_a, tri_a, sqr_a, ea, v->ra, v->ka1, v->ka2, &wa);
     }
     /* osc A goes out one sample late so a sync reset can be band-limited on both sides */
     int32_t oa_out = v->a_prev;
@@ -1039,8 +1098,9 @@ static void voice_audio(voice_t *v, int i, int32_t *out, int n, int32_t g0, int3
       x += m28(D->noise_amp, v->nz);
     }
     x += m22(HISS_Q22, vrnd22(v)); /* VCO / mixer hiss and the circuit noise that starts self-oscillation */
-    if (pmfl) {                    /* osc B -> cutoff at audio rate: the coefficients follow every sample */
-      filt_coefs(v, i, v->oct + m16(pm_src(v->bph, v->db, PMF_DC_Q16, PMF_AC_Q16, PMF_SQ_Q16), D->pmf_amt));
+    PROF_LAP(P8_PR_OSC);
+    if (pmfl) { /* osc B -> cutoff at audio rate: the coefficients follow every sample */
+      filt_coefs(v, i, v->oct + m16(pm_src(v->bph, v->db, PMF_DC_Q16, PMF_AC_Q16, PMF_SQ_Q16), D->pmf_amt), P8_PMF_TABLE);
     }
     /* ---- V3320 grey-box: 4 OTA-C poles; resonance OTA fed from OUT4 against OUT2 through C1 (QCOMP) */
     const int32_t G = v->G, Gl = v->Gl, H1 = v->H1, Gq = v->Gq, A = v->A, G2 = v->G2;
@@ -1062,7 +1122,7 @@ static void voice_audio(voice_t *v, int i, int32_t *out, int n, int32_t g0, int3
     int32_t o2c = m28(G, S1) + S2;
     int32_t B = (m28(v->G3, S1) + m28(G2, S2) + m28(G, S3) + S4) - m28(GB_RHF_Q28, o2c) - m28(GB_RR_Q28, m28(Gq, o2c) + Sq);
     int32_t u = 0, fbh = v->sfb;
-    for (int it = 0; it < 2; it++) { /* resonance OTA tanh: secant gain from the previous estimate, refined once */
+    for (int it = 0; it < P8_RES_ITERS; it++) { /* resonance OTA tanh: secant gain from the previous estimate, refined once */
       int32_t ke = m28(v->K, p8_fsec(m28(fbh, GB_RES_IVT)));
       int32_t kc = m28(ke, GB_C1);
       u = m28(xin - m28(kc, B - v->spost), p8_recip28(ONE28 + m28(kc, A)));
@@ -1090,6 +1150,7 @@ static void voice_audio(voice_t *v, int i, int32_t *out, int n, int32_t g0, int3
       int32_t vv = m28(fb - v->spost, GB_GH), o = vv + v->spost;
       v->spost = o + vv, v->sfb = fb - o;
     }
+    PROF_LAP(P8_PR_VCF);
     /* VCA: env -> firmware smoothing -> S&H RC -> AMP CV slew (RC bridged by diodes) -> ring */
     v->vca_sm += m30(ae_t - v->vca_sm, VCA_C);
     v->cv_amp += m30(v->vca_sm - v->cv_amp, CV_RC_C);
@@ -1113,6 +1174,7 @@ static void voice_audio(voice_t *v, int i, int32_t *out, int n, int32_t g0, int3
       vca = m15(vca, sg);
     }
     out[s] += m30(y, vca);
+    PROF_LAP(P8_PR_VCA);
   }
 }
 
@@ -1199,32 +1261,121 @@ static void shared(void) {
   E.ticks++;
 }
 
-void p8_render(int32_t *out, int n) {
+/* A control block's voices on one core or two: core 0 decides, in voice order, what each voice does (idle, quiet,
+ * a steal's restart: those use the shared random numbers and the last pitch), then each core runs its half into its
+ * own mix, and core 0 adds the two. Voices touch only their own state: the same output as one pass */
+enum { VA_SKIP,
+       VA_FENV,
+       VA_QUIET,
+       VA_RUN };
+static struct {
+  uint8_t act[P8_NV];
+  int32_t g0[P8_NV], gstep[P8_NV];
+  int32_t mix[2][P8_CR];
+  int v1;              /* core 1 runs voices v1.. */
+  const int32_t *fxIn; /* and first the effects of the chunk before (0: none) */
+  int32_t *fxOut;
+  uint32_t fxT, vT, vN; /* ticks: the effects, core 0's voices; core 0's running voices */
+  int32_t cf, cv;       /* smoothed ticks a chunk: the effects, a voice (the split; the sound does not depend on it) */
+} RV;
+uint32_t p8_fx_ticks; /* the effects' time this block (p8_render_fx) */
+
+static void runVoices(uint32_t k) {
+  int32_t *mix = RV.mix[k];
+  const uint32_t t0 = ticks();
+  if (k && RV.fxIn) {
+    p8fx_process(RV.fxIn, RV.fxOut, P8_CR);
+    RV.fxT = ticks() - t0;
+  }
+  for (int s = 0; s < P8_CR; s++) {
+    mix[s] = 0;
+  }
+#if P8_PROF
+  uint32_t *pr = k ? p8_prof1 : p8_prof;
+#else
+  uint32_t *pr = 0;
+#endif
+  for (int i = k ? RV.v1 : 0; i < (k ? P8_NV : RV.v1); i++) {
+    voice_t *v = &E.V[i];
+    switch (RV.act[i]) {
+      case VA_FENV: /* a silent voice's filter envelope keeps running */
+        env_tick(&v->fenv, &E.D.fil);
+        break;
+      case VA_QUIET:
+        voice_control(v, i);
+        break;
+      case VA_RUN:
+        voice_control(v, i);
+        voice_audio(v, i, mix, P8_CR, RV.g0[i], RV.gstep[i], pr);
+        break;
+    }
+  }
+  if (!k) {
+    RV.vT = ticks() - t0;
+  }
+}
+
+#if defined(FOMA_SECOND_CORE) && FOMA_SECOND_CORE
+static int twoCores(void (*fn)(uint32_t)) { /* fn(1) on the second core while this one does fn(0) */
+  if (!core2_run(fn, 1)) {
+    return 0;
+  }
+  fn(0);
+  if (core2_wait() < 0) {
+    fn(1); /* (it stopped for good: a misread, a fault) */
+  }
+  return 1;
+}
+#else
+static int twoCores(void (*fn)(uint32_t)) {
+  (void)fn;
+  return 0;
+}
+#endif
+
+static void render(int32_t *out, int32_t *st, int n) {
+  RV.fxIn = 0;
+  p8_fx_ticks = 0;
+#if P8_PROF
+  const uint32_t t0 = ticks();
+  for (int k = 0; k < P8_PR_N; k++) {
+    p8_prof[k] = 0;
+  }
+#endif
   if (!E.has_patch) {
     for (int s = 0; s < n; s++) {
       out[s] = 0;
     }
+    if (st) {
+      p8fx_process(out, st, n);
+    }
     return;
   }
-  int32_t mix[P8_CR];
   for (int o = 0; o < n; o += P8_CR) {
     shared();
-    for (int s = 0; s < P8_CR; s++) {
-      mix[s] = 0;
-    }
     const int N = pool();
+    int busy = 0;
     for (int i = 0; i < P8_NV; i++) {
       voice_t *v = &E.V[i];
+      RV.act[i] = VA_SKIP;
       int in_pool = i < N && (E.mask >> i & 1);
       int ringing = i >= N && (v->gate || v->aenv.st != E_IDLE || v->steal > 0);
       if (!in_pool && !ringing) {
         continue;
       }
       if (v->aenv.st == E_IDLE && !v->gate && v->steal <= 0 && absi(v->rbp) + absi(v->rlp) < 1074 && v->cv_as < 1074) {
-        if (v->fenv.st != E_IDLE) { /* a silent voice's filter envelope keeps running */
-          env_tick(&v->fenv, &E.D.fil);
+        if (v->fenv.st != E_IDLE) {
+          RV.act[i] = VA_FENV;
         }
         v->vca_sm = v->cv_amp = 0;
+        continue;
+      }
+      if (v->aenv.st == E_IDLE && !v->gate && v->steal <= 0 && absi(v->rbp) + absi(v->rlp) < P8_QUIET_RING && v->cv_as < P8_QUIET_CV &&
+          v->vca_sm < P8_QUIET_CV && v->cv_amp < P8_QUIET_CV) {
+        /* released, and its VCA too low to reach the 16-bit output (under half a bit, for any filter level): the
+         * audio waits; the VCA ring (1.2 Hz, seconds) runs on at the control rate until the voice is idle */
+        v->vca_sm = v->cv_amp = v->cv_as = 0;
+        RV.act[i] = VA_QUIET;
         continue;
       }
       int32_t g0 = 32768, gstep = 0;
@@ -1241,25 +1392,69 @@ void p8_render(int32_t *out, int n) {
           v->steal -= P8_CR;
         }
       }
-      voice_control(v, i);
-      voice_audio(v, i, mix, P8_CR, g0, gstep);
+      RV.act[i] = VA_RUN, RV.g0[i] = g0, RV.gstep[i] = gstep;
+      busy++;
+    }
+    /* core 1: the upper voices, and the effects of the chunk before: core 0 gets enough voices to match */
+    int c1 = busy / 2;
+    if (RV.fxIn && RV.cv > 0) {
+      c1 = (int)(((int64_t)busy * RV.cv - RV.cf + RV.cv) / (2 * RV.cv)); /* (rounded) */
+      c1 = c1 < 0 ? 0 : c1 > busy ? busy
+                                  : c1;
+    }
+    int half = busy - c1, v1 = 0;
+    while (v1 < P8_NV && half > 0) {
+      half -= RV.act[v1++] == VA_RUN;
+    }
+    RV.v1 = v1;
+    int two = RV.fxIn != 0;
+    for (int i = v1; i < P8_NV; i++) {
+      two |= RV.act[i] != VA_SKIP;
+    }
+    if (!two || !twoCores(runVoices)) {
+      runVoices(0), runVoices(1);
+    }
+    if (RV.fxIn) {
+      p8_fx_ticks += RV.fxT;
+      RV.cf += ((int32_t)RV.fxT - RV.cf) >> 3;
+    }
+    if (busy - c1 > 0) {
+      RV.cv += ((int32_t)(RV.vT / (uint32_t)(busy - c1)) - RV.cv) >> 3;
     }
     for (int s = 0; s < P8_CR; s++) { /* DC block, output one-pole, calibrated level */
-      int32_t x = mix[s];
+      int32_t x = RV.mix[0][s] + RV.mix[1][s];
       int32_t y = m30(OUT_HPA, E.hp_y + x - E.hp_x);
       E.hp_x = x, E.hp_y = y;
       int32_t lo = m30(OUT_LP_B, y + E.lp1_x) - m30(OUT_LP_A, E.lp1_y);
       E.lp1_x = y, E.lp1_y = lo;
       out[o + s] = m30(lo, OUT_GAIN_Q30) >> 7; /* Q22 -> Q15 */
     }
+    if (st) {
+      RV.fxIn = out + o, RV.fxOut = st + 2 * o;
+    }
   }
+  if (RV.fxIn) { /* the last chunk's effects */
+    const uint32_t t = ticks();
+    p8fx_process(RV.fxIn, RV.fxOut, P8_CR);
+    p8_fx_ticks += ticks() - t;
+    RV.fxIn = 0;
+  }
+#if P8_PROF
+  p8_prof[P8_PR_CTRL] = ticks() - t0 - p8_prof[P8_PR_OSC] - p8_prof[P8_PR_VCF] - p8_prof[P8_PR_VCA];
+#endif
 }
+
+void p8_render(int32_t *out, int n) { render(out, 0, n); }
+/* p8_render, then p8fx_process(out, st, n): the same output, the effects of each 16 samples alongside the voices of
+ * the next on two cores */
+void p8_render_fx(int32_t *out, int32_t *st, int n) { render(out, st, n); }
 
 /* ---------------------------------------------------------------- settings */
 void p8_init(uint32_t seed) {
   for (uint32_t k = 0; k < sizeof E; k++) {
     ((uint8_t *)&E)[k] = 0;
   }
+  fc_init();
   E.rng = seed ? seed : 12345;
   E.mask = 0xFF, E.nvoices = P8_NV, E.uni_n = P8_NV, E.u_spread = 65536, E.bpm100 = 12000;
   E.last_pitch = -1, E.arp_note = -1, E.arp_off_t = -1, E.arp_ui_mode = -1, E.arp_oct = 1, E.arp_div = 6, E.arp_vel = 100, E.lfo_div = 4;

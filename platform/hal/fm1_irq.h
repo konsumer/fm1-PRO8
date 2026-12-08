@@ -15,6 +15,9 @@
  */
 #pragma once
 #include <stdint.h>
+#ifndef FM1_CPU1
+#define FM1_CPU1 0   /* 1: the second core runs (fm1_cpu1.h): its faults are handled here first */
+#endif
 
 #define FM1_VEC ((volatile uint32_t *)0x01C7FE00u)
 #define FM1_ICFG(n) (*(volatile uint32_t *)(0x1EEF100u + 4u * ((n) >> 3)))
@@ -90,11 +93,20 @@ static void fm1_irq_enable_all(void)
 /* called from fm1_fatal_common (fm1_vec.S) with the saved frame:
  * f[0..15] r0..r15, f[16] reti, f[17] rete, f[18] retx, f[19] stub+6,
  * f[20] psr, f[21] icfg, f[22] usp, f[23] ssp, f[24] sp, f[25] interrupted rets */
+#if FM1_CPU1
+static int fm1_cpu1_fault_c(const uint32_t *f);   /* fm1_cpu1.h: 1 = the second core's fault, handled */
+#endif
+/* Returns only to resume CPU0 after a fault of the second core's (FM1_CPU1) */
 void fm1_fault_c(uint32_t *f)
 {
     static volatile uint32_t in_fault;
-    uint32_t i, count = fm1_crash.magic == FM1_CRASH_MAGIC ? fm1_crash.count : 0;
-    uint32_t early = fm1_crash.magic == FM1_CRASH_MAGIC ? fm1_crash.early : 0;
+    uint32_t i, count, early;
+#if FM1_CPU1
+    if (fm1_cpu1_fault_c(f))
+        return;
+#endif
+    count = fm1_crash.magic == FM1_CRASH_MAGIC ? fm1_crash.count : 0;
+    early = fm1_crash.magic == FM1_CRASH_MAGIC ? fm1_crash.early : 0;
     fm1_irq_off();
     if (in_fault++)                           /* fault while reporting: reset at once */
         *(volatile uint32_t *)0x10000u |= 1u << 4;

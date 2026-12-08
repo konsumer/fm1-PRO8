@@ -12,10 +12,15 @@
 
 #include <stdint.h>
 
+#define FM1_CPU1 FOMA_SECOND_CORE /* (the HAL: hold it on a reset, take its faults) */
+
 #include "fm1_time.h"
 #include "fm1_sys.h"
 #include "fm1_irq.h"
 #include "fm1_guard.h"
+#if FOMA_SECOND_CORE
+#include "fm1_cpu1.h"
+#endif
 #include "fm1_input.h"
 #include "fm1_timer.h"
 #include "fm1_lcd_hw.h"
@@ -289,6 +294,28 @@ void midi_send(uint8_t status, uint8_t d1, uint8_t d2) {
 /* ---- time */
 uint32_t millis(void) { return fm1_ms; }
 uint32_t micros(void) { return fm1_micros(); }
+uint32_t ticks(void) { return fm1_ticks(); }
+
+#if FOMA_SECOND_CORE
+int core2_run(void (*fn)(uint32_t), uint32_t arg) { return fm1_cpu1_run(fn, arg); }
+int core2_wait(void) { return fm1_cpu1_wait(); }
+int core2_state(void) { return fm1_cpu1_on ? 1 : -(int)fm1_cpu1_gave_up; }
+void core2_misread(uint32_t w[7]) { /* the job it refused: request, then as it read them: done, fn, arg, check; then
+                                     * CPU0's complete and request */
+  w[0] = fm1_cpu1_mb.misread, w[1] = fm1_cpu1_mb.seen[0], w[2] = fm1_cpu1_mb.seen[1], w[3] = fm1_cpu1_mb.seen[2];
+  w[4] = fm1_cpu1_mb.seen[3], w[5] = fm1_cpu1_mb.complete, w[6] = fm1_cpu1_mb.request;
+}
+
+static void core2_start(void) { /* at power-on, before the audio and the timers, interrupts off */
+  static const char id[] = APP_NAME APP_VER __DATE__ __TIME__;
+  uint32_t h = 2166136261u;
+  for (const char *c = id; *c; c++) {
+    h = (h ^ (uint8_t)*c) * 16777619u;
+  }
+  fm1_cpu1_bar_build(h); /* a new build may try two cores again */
+  fm1_cpu1_start();
+}
+#endif
 
 /* ---- the panel, as seen by one pass of loop() */
 static uint32_t in_keys, in_kp, in_kr, in_btn, in_bp, in_br, in_master = 512;
@@ -542,6 +569,9 @@ void fm1_cstart(void) {
   if (boot_mode == BOOT_RECOVERY || recovery_key()) {
     recovery_main(); /* OCT- at power-on: the USB rescue */
   }
+#if FOMA_SECOND_CORE
+  core2_start();
+#endif
   flash_ok = FL_JEDEC_OK(FL_FAR(fl_jedec_ram)());
   ota_boot_cleanup();
   lcd_init();

@@ -6,6 +6,9 @@
 #include "p800_fx.h"
 #include "p800_math.h"
 #include "fm1.h"
+#if P8_PROF >= 2
+#include "p800_engine.h" /* p8_prof */
+#endif
 
 typedef struct { /* circular delay line with a cubic (Hermite) fractional read */
   int16_t *b;
@@ -18,6 +21,9 @@ static inline int32_t wrapi(int32_t i, int32_t n) { /* i in (-n, 2n) */
 }
 static inline int32_t lread(const line_t *l, int32_t idx) {
   idx = wrapi(idx, l->n);
+  if (l->filled == l->n) {
+    return l->b[idx]; /* (a full line: every distance holds a sample) */
+  }
   int32_t dist = wrapi(l->w - idx - 1, l->n) + 1;
   return dist <= l->filled ? l->b[idx] : 0;
 }
@@ -36,6 +42,16 @@ static inline int32_t ltap(const line_t *l, int32_t d) { /* d samples back, Q16 
   int32_t t = ((c3 * f) >> 15) + c2;
   t = (int32_t)(((int64_t)t * f) >> 15) + c1;
   return (int32_t)(((int64_t)t * f) >> 16) + y1;
+}
+#ifndef P8_FX_FULL
+#define P8_FX_FULL 0 /* 1: the reverb as PRO8 (cubic taps, line modulation every sample); 0: linear taps, modulation \
+                      * every 16 samples: a sixth of the effects' load (the PRO-800 has no effects; issue #4) */
+#endif
+static inline int32_t ltap_lin(const line_t *l, int32_t d) { /* d samples back, Q16 (>= 2): linear */
+  d = clampi(d, 2 << 16, (l->n - 3) << 16);
+  int32_t p = (l->w << 16) - d, i = p >> 16, f = p & 0xFFFF;
+  int32_t y1 = lread(l, i), y2 = lread(l, i + 1);
+  return y1 + (int32_t)(((int64_t)(y2 - y1) * f) >> 16);
 }
 static inline int32_t lat(const line_t *l, int32_t d) { return d <= 0 ? 0 : lread(l, l->w - (d < l->n - 1 ? d : l->n - 1)); }
 static void lclear(line_t *l) { l->w = l->filled = 0; }
@@ -66,6 +82,9 @@ static struct {
   int32_t bl1, bl2, br1, br2;                           /* BBD low-pass states */
   int activeDlType, lastDlType, activeRvType, lastRvType, shActive;
   int32_t dyl, dyr, ryl, ryr; /* last half-rate outputs (for the interpolation) */
+  uint32_t pos;               /* samples processed (the reverb's gains every 64: in step whatever the calls' sizes) */
+  int32_t md[8];              /* the reverb lines' modulation (cheap: every 16 samples) */
+  int32_t chCm, chNrm;        /* the chorus mix and its normalisation (chCm -1: none yet) */
 } F;
 
 static int32_t u16(int k) { return F.p[k]; } /* p / 65535 ~ p / 65536 */
@@ -130,6 +149,7 @@ void p8fx_init(void) {
     F.p[k] = FX_DEFAULT[k];
   }
   F.bpm100 = 12000;
+  F.chCm = -1;
   F.ch = (line_t){ch_b, FX_CH_LEN, 0, 0};
   F.dlL = (line_t){dlL_b, FX_DL_LEN, 0, 0};
   F.dlR = (line_t){dlR_b, FX_DL_LEN, 0, 0};
@@ -187,6 +207,12 @@ void p8fx_process(const int32_t *in, int32_t *out, int n) {
   const int32_t size = u16(FX_RV_SIZE), damp = u16(FX_RV_DAMP), rvMix = u16(FX_RV_MIX) >> 1;
   const int32_t preTarget = m16(u16(FX_RV_PRE), 4410 << 16); /* 0.2 s, Q16 samples */
 
+#if P8_PROF >= 2
+  uint32_t tq = ticks(), tq1;
+#define FXLAP(k) (tq1 = ticks(), p8_prof[k] += tq1 - tq, tq = tq1)
+#else
+#define FXLAP(k)
+#endif
   for (int i = 0; i < n; i += 2) {
     int32_t L[2], R[2];
     for (int j = 0; j < 2; j++) { /* ---- chorus (full rate) */
@@ -205,14 +231,18 @@ void p8fx_process(const int32_t *in, int32_t *out, int n) {
         int32_t wr = ltap(&F.ch, base + (int32_t)(((int64_t)dep * (32768 - m)) >> 16));
         F.bl1 += m30(wl - F.bl1, FX_BBD_A), F.bl2 += m30(F.bl1 - F.bl2, FX_BBD_A);
         F.br1 += m30(wr - F.br1, FX_BBD_A), F.br2 += m30(F.br1 - F.br2, FX_BBD_A);
-        const int32_t cm = m30(chMix, F.chGate);                  /* Q15 */
-        const int32_t nrm = p8_recip28(ONE28 + (cm << 12)) >> 13; /* 1 / (1 + 0.5 cm), Q15 */
+        const int32_t cm = m30(chMix, F.chGate); /* Q15 */
+        if (cm != F.chCm) {                      /* 1 / (1 + 0.5 cm), Q15: a new value only while the gate ramps */
+          F.chCm = cm, F.chNrm = p8_recip28(ONE28 + (cm << 12)) >> 13;
+        }
+        const int32_t nrm = F.chNrm;
         l = m15(x + m15(cm, F.bl2), nrm), r = m15(x + m15(cm, F.br2), nrm);
       } else if (chWas) {
         clear_chorus();
       }
       L[j] = l, R[j] = r;
     }
+    FXLAP(P8_PR_FXC);
     /* ---- delay (half rate) */
     int32_t mono = (L[0] + L[1] + R[0] + R[1]) >> 2;
     int32_t yl = 0, yr = 0;
@@ -261,6 +291,7 @@ void p8fx_process(const int32_t *in, int32_t *out, int n) {
     } else if (dlWas) {
       clear_delay();
     }
+    FXLAP(P8_PR_FXD);
     /* ---- reverb (half rate) */
     int32_t wl = 0, wr = 0;
     const int rvWas = F.rvGate > 0;
@@ -293,6 +324,7 @@ void p8fx_process(const int32_t *in, int32_t *out, int n) {
       for (int k = 0; k < 4; k++) {
         s = allpass(&F.dif[k], s);
       }
+      FXLAP(P8_PR_FXR1);
       /* rt60 (Q16 s): plate 0.6 + 3.4 size, hall 1.2 + 7 size, cloud 3 + 17 size */
       const int32_t rt60 = t == 0 ? 39322 + m16(size, 222822) : t == 1 ? 78643 + m16(size, 458752)
                                                                        : 196608 + m16(size, 1114112);
@@ -302,18 +334,27 @@ void p8fx_process(const int32_t *in, int32_t *out, int n) {
       static int32_t g[8]; /* feedback gains: 10^(-3 dl / (rt60 sr)) (1 - 0.12 shim) */
       for (int k = 0; k < 8; k++) {
         int32_t dl = m16(FDN_BASE_Q16[k], F.rvScaleCur); /* Q16 samples */
-        if ((i & 63) == 0) {
+        if (((F.pos + (uint32_t)i) & 63) == 0) {
           /* -log2 g = 3 log2(10) dl / sr / rt60 */
           int32_t lx = L2_3LOG10 + p8_log2((uint32_t)dl) - (16 << 16) - L2_SR2 - lrt;
           int32_t ng = (int32_t)p8_exp2(lx + (16 << 16)); /* Q16 */
           g[k] = (int32_t)p8_exp2(-ng + (15 << 16));      /* Q15 */
           g[k] = m16(g[k], 65536 - m16(shim, 7864));
         }
+#if P8_FX_FULL
         int32_t md = m15(modDepth, sine(F.mph + (uint32_t)k * 0x20000000u));
         int32_t dd = dl + md;
         o[k] = ltap(&F.fdn[k], dd < 4 << 16 ? 4 << 16 : dd);
+#else /* the modulation (under 1 Hz) every 16 samples */
+        if (((F.pos + (uint32_t)i) & 15) == 0) {
+          F.md[k] = m15(modDepth, sine(F.mph + (uint32_t)k * 0x20000000u));
+        }
+        int32_t dd = dl + F.md[k];
+        o[k] = ltap_lin(&F.fdn[k], dd < 4 << 16 ? 4 << 16 : dd);
+#endif
         o[k] = onepole(&F.dz[k], o[k], da);
       }
+      FXLAP(P8_PR_FXR2);
       int32_t sum = 0;
       for (int k = 0; k < 8; k++) {
         sum += o[k];
@@ -339,6 +380,7 @@ void p8fx_process(const int32_t *in, int32_t *out, int n) {
     } else if (rvWas) {
       clear_reverb();
     }
+    FXLAP(P8_PR_FXR);
     /* back to the full rate: linear interpolation of the half-rate outputs */
     int32_t el = yl + wl, er = yr + wr;
     out[2 * i] = L[0] + ((F.dyl + el) >> 1);
@@ -347,4 +389,5 @@ void p8fx_process(const int32_t *in, int32_t *out, int n) {
     out[2 * i + 3] = R[1] + er;
     F.dyl = el, F.dyr = er;
   }
+  F.pos += (uint32_t)n;
 }

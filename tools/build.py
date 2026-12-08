@@ -11,6 +11,7 @@ the app, the update loader, the checks that keep a build from bricking the FM-1,
 """
 
 import argparse
+import fnmatch
 import json
 import os
 import re
@@ -82,7 +83,15 @@ def tc_all(*cmds):
 
 # firmware.json "options": the platform's parts you can leave out (all in unless set false), as FOMA_* in fm1.h.
 # bluetooth (BLE MIDI) is off unless set true on "felucca" (platform/bt.c, the own stack), on unless set false on "mvave"
-OPTIONS = {"usb_audio": "FOMA_USB_AUDIO", "trs_midi": "FOMA_TRS_MIDI", "midi_clock": "FOMA_MIDI_CLOCK", "bluetooth": "FOMA_BLUETOOTH"}
+# second_core (the chip's second CPU for audio(), platform/hal/fm1_cpu1.h) is off unless set true
+OPTIONS = {
+  "usb_audio": "FOMA_USB_AUDIO",
+  "trs_midi": "FOMA_TRS_MIDI",
+  "midi_clock": "FOMA_MIDI_CLOCK",
+  "bluetooth": "FOMA_BLUETOOTH",
+  "second_core": "FOMA_SECOND_CORE",
+}
+OFF_BY_DEFAULT = {"second_core"}
 # firmware.json "platform": what runs under your code on the FM-1
 #   felucca  Felucca's platform (the default): all source, Felucca's flash layout and updater, the USB rescue
 #   mvave    M-VAVE's FM1 SDK (platform/mvave, its binary library): Bluetooth, M-VAVE's layout and updater
@@ -116,9 +125,24 @@ def config():
     raise BuildError(f"firmware.json: unknown option {', '.join(bad)} (there are: {', '.join(OPTIONS)})")
   mv = c["platform"] == "mvave"
   c["user_bytes"] = mvpack.USER_SIZE  # M-VAVE's layout (the SDK's flash API takes no other)
-  on = {k: bool(opts.get(k, mv if k == "bluetooth" else True)) for k in OPTIONS}
+  on = {k: bool(opts.get(k, mv if k == "bluetooth" else k not in OFF_BY_DEFAULT)) for k in OPTIONS}
+  c["second_core"] = on["second_core"] and not mv
   c["defines"] = [f"-D{OPTIONS[k]}={int(on[k])}" for k in OPTIONS] + [f"-DFOMA_MVAVE={int(mv)}"]
+  cf = c.get("cflags", {})
+  if not isinstance(cf, dict) or not all(isinstance(v, list) and all(isinstance(f, str) for f in v) for v in cf.values()):
+    raise BuildError('firmware.json: "cflags" maps a pattern to a list of flags, as {"src/dsp*.c": ["-O2"]}')
+  c["cflags"] = cf
   return c
+
+
+def cflags(cfg, s):
+  """firmware.json's extra flags for source s (a pattern's flags in order: a later one wins)"""
+  return [f for pat, fl in cfg["cflags"].items() if fnmatch.fnmatch(rel(s), pat) for f in fl]
+
+
+def cdefines(cfg):
+  """the -D / -U among firmware.json's cflags, for the emulator (one compile for every file)"""
+  return list(dict.fromkeys(f for fl in cfg["cflags"].values() for f in fl if f[:2] in ("-D", "-U")))
 
 
 # ---- the emulator: the same code against platform/web.c, as WebAssembly
@@ -140,6 +164,7 @@ def build_wasm(cfg):
       f'-DAPP_NAME="{cfg["name"]}"',
       f'-DAPP_VER="{cfg["version"]}"',
       *cfg["defines"],
+      *cdefines(cfg),
       "-Wl,--no-entry",
       "-Wl,-z,stack-size=1048576",
       "-o",
@@ -211,12 +236,15 @@ def build_app(cfg):
   FW.mkdir(parents=True, exist_ok=True)
   flags = [*CFLAGS, *INCLUDES, f'-DAPP_NAME="{cfg["name"]}"', f'-DAPP_VER="{cfg["version"]}"', f'-DFELUCCA_ID="{cfg["product"]}"', *cfg["defines"]]
   objs, cmds = [], []
-  for s in [PLAT / "crt0.S", PLAT / "hal/fm1_vec.S", PLAT / "hal/fm1_isr.S"]:
+  asm = [PLAT / "crt0.S", PLAT / "hal/fm1_vec.S", PLAT / "hal/fm1_isr.S"]
+  if cfg["second_core"]:
+    asm.append(PLAT / "hal/fm1_cpu1.S")
+  for s in asm:
     objs.append(FW / (s.stem + ".o"))
     cmds.append(("cc", "-c", s, "-o", objs[-1]))
   for s in [PLAT / "fm1.c", *sources()]:
     objs.append(FW / (("platform_" if s.parent == PLAT else "app_") + s.stem + ".o"))
-    cmds.append(("cc", *flags, "-c", s, "-o", objs[-1]))
+    cmds.append(("cc", *flags, *cflags(cfg, s), "-c", s, "-o", objs[-1]))
   tc_all(*cmds)
   elf = FW / "firmware.elf"
   try:
@@ -289,7 +317,13 @@ def check(img, syms, dis, rt):
     errors.append(f"_start is not at {APP_XIP:#x}")
   if img[:4] != bytes.fromhex("04818000"):
     errors.append(f"image starts with {img[:4].hex()}, not the entry stub")
-  rt_calls = [ln for ln in rt.splitlines() if re.search(r"\bcall\b", ln)]
+  c1 = re.search(r"^([0-9a-f]+) .*\s([0-9a-f]+)\s+fm1_cpu1_main$", syms, re.M)
+  c1 = (int(c1[1], 16), int(c1[1], 16) + int(c1[2], 16)) if c1 else (0, 0)
+  rt_calls = []  # (the second core's loop calls its job: it runs while CPU0 waits, the flash on)
+  for ln in rt.splitlines():
+    m = re.match(r"^\s*([0-9a-f]+):", ln)
+    if m and re.search(r"\bcall\b", ln) and not c1[0] <= int(m[1], 16) < c1[1]:
+      rt_calls.append(ln)
   if rt_calls:  # RAM code runs with the flash off: no calls into XIP
     errors.append(f".ram_text contains calls: {rt_calls[:3]}")
   fn = "?"
@@ -396,7 +430,7 @@ def build_mvave(cfg):
   objs, cmds = [], []
   for i, (s, inc) in enumerate(units):
     objs.append(out / f"{i}_{s.stem}.o")
-    cmds.append(("cc", *common, *inc, "-c", s, "-o", objs[-1]))
+    cmds.append(("cc", *common, *inc, *cflags(cfg, s), "-c", s, "-o", objs[-1]))
   tc_all(*cmds)
   ld = (MV / "sdk/config/linker.ld.in").read_text()
   ld = ld.replace("@SBC_DECODER@", "sbc_decoder\n").replace("@ACL_TX_EXTRA@", " + 1024").replace("@ACL_RX_EXTRA@", " + 4096")

@@ -133,14 +133,31 @@ static void publish_settings(void) {
 }
 
 /* ---------------------------------------------------------------- audio() */
-static volatile uint32_t cpu_load; /* % of the block's time, peak-held */
+/* audio()'s share of the time, % x 10, since loop() last took it (cpu_take): the mean and the worst block */
+static volatile uint32_t cpu_sum, cpu_n, cpu_peak, cpu_take;
+static int cpu_avg, cpu_pk; /* loop(): the last half second's */
+#if P8_PROF
+enum { PR_FX = P8_PR_N,
+       PR_N };
+static volatile uint32_t prof_sum[PR_N], prof_frames; /* ticks() per section, frames, since cpu_take */
+static int prof_pc[PR_N];
+#endif
 static volatile uint32_t ext_bpm100;
 static int32_t mono_buf[256], st_buf[512];
 
 void audio(int32_t *out, uint32_t frames) {
   static uint32_t seen = ~0u, pv = ~0u, fv = ~0u, sv = ~0u;
   static int32_t level = 1 << 14;
-  uint32_t t0 = micros();
+  const uint32_t t0 = ticks();
+  if (cpu_take) { /* loop() has read the meter: start the next half second */
+    cpu_take = 0, cpu_sum = cpu_n = cpu_peak = 0;
+#if P8_PROF
+    for (int k = 0; k < PR_N; k++) {
+      prof_sum[k] = 0;
+    }
+    prof_frames = 0;
+#endif
+  }
   uint32_t s = sh.seq;
   if (!(s & 1) && s != seen) { /* loop() is not half-way through writing it */
     seen = s;
@@ -191,8 +208,14 @@ void audio(int32_t *out, uint32_t frames) {
   }
   for (uint32_t o = 0; o < frames; o += 256) {
     int n = frames - o > 256 ? 256 : (int)(frames - o);
-    p8_render(mono_buf, n);
-    p8fx_process(mono_buf, st_buf, n);
+    p8_render_fx(mono_buf, st_buf, n); /* the voices, and the effects alongside on the other core */
+#if P8_PROF
+    prof_sum[PR_FX] += p8_fx_ticks;
+    for (int k = 0; k < P8_PR_N; k++) {
+      prof_sum[k] += p8_prof[k];
+    }
+    prof_frames += n;
+#endif
     for (int i = 0; i < 2 * n; i++) {
       int32_t y = (int32_t)(((int64_t)st_buf[i] * level) >> 14);
       out[2 * o + i] += y < -32767 ? -32767 : y > 32767 ? 32767
@@ -205,8 +228,13 @@ void audio(int32_t *out, uint32_t frames) {
     out[i] += in[i];
   }
 #endif
-  uint32_t load = (micros() - t0) * 100 / (frames * 1000000u / SAMPLE_RATE + 1);
-  cpu_load = load > cpu_load ? load : cpu_load - (cpu_load > 0);
+  /* 44.1 kHz: a frame is 544.2 ticks() */
+  const uint32_t used = ticks() - t0, avail = frames * 5442 / 10;
+  const uint32_t load = avail ? (uint32_t)((uint64_t)used * 1000 / avail) : 0;
+  cpu_sum += load, cpu_n++;
+  if (load > cpu_peak) {
+    cpu_peak = load;
+  }
 }
 
 /* ---------------------------------------------------------------- the patch: fields, CCs */
@@ -631,6 +659,97 @@ static void load_preset(int n) {
   publish_patch(0), publish_fx();
 }
 
+#if P8_BENCH
+/* ---------------------------------------------------------------- the bench (firmware.json "cflags":
+ * -DP8_BENCH=1 -DP8_PROF=1, run by tools/bench.py): every factory patch with an 8-note chord (arpeggiator off), then
+ * the heavy set-ups, over and over; one line each to the computer:
+ *   R name notes mean peak K O F A X    (load in % x 10 of the real-time budget; sections in % x 10 too) */
+#include "bench.h"
+enum { B_FORCED = 5,
+       B_N = BANK_N + B_FORCED };
+static const char *const B_FORCED_NAME[B_FORCED] = {"idle", "A00-nofx", "A55-nofx", "A55-fx", "A55-uni8-fx"};
+static void bench_step(void) {
+  static const int CHORD[8] = {48, 52, 55, 59, 60, 64, 67, 71};
+  static int s = -1, phase, notes;
+  static uint32_t at;
+  static char name[24];
+  const uint32_t now = millis();
+  const int forced = s >= BANK_N;
+  if (s < 0) { /* a pass begins */
+    bench_puts("BEGIN PRO8 " P8_PR_LABELS " X\n");
+    bench_micro();
+    store.g[G_ARPMODE] = 0, store.g[G_VOICES] = 8, store.g[G_UNI] = 8, store.g[G_POLYUNI] = 0, store.g[G_MONO] = 0;
+    publish_settings();
+    s = P8_BENCH == 2 ? BANK_N : 0, phase = 4, at = now; /* 2: the set-ups only */
+  }
+  if (phase == 4) { /* the header out before any sound */
+    if (bench_r == bench_w && now - at >= 100u) {
+      phase = 0;
+    }
+  } else if (phase == 0) { /* load the sound, play the chord */
+    to_engine(0xB0, 120, 0);
+    notes = 8;
+    if (!forced) {
+      load_preset(s);
+      preset_label(s, name);
+    } else {
+      const int f = s - BANK_N;
+      const char *n = B_FORCED_NAME[f];
+      int i = 0;
+      for (; n[i]; i++) {
+        name[i] = n[i];
+      }
+      name[i] = 0;
+      load_preset(f <= 1 ? 0 : 55);
+      notes = f == 0 ? 0 : f == 4 ? 1
+                                  : 8;
+      fxv[FX_CH_ON] = fxv[FX_DL_ON] = fxv[FX_RV_ON] = f >= 3 ? 65535 : 0;
+      patch[71] = f == 4; /* unison */
+      publish_patch(0), publish_fx();
+    }
+    for (int i = 0; i < notes; i++) {
+      to_engine(0x90, (uint8_t)CHORD[i], 100);
+    }
+    at = now, phase = 1;
+  } else if (phase == 1 && now - at >= (forced ? (notes ? 1000u : 8000u) : 300u)) { /* settled: measure from here
+                                                                                     * (idle: the last sound's tail gone) */
+    cpu_take = 1;
+    at = now, phase = 2;
+  } else if (phase == 2 && now - at >= (forced ? 3000u : 700u) && !cpu_take && cpu_n) {
+    bench_puts("R "), bench_puts(name), bench_puts(" "), bench_int(notes), bench_puts(" ");
+    bench_int((int32_t)(cpu_sum / cpu_n)), bench_puts(" "), bench_int((int32_t)cpu_peak);
+#if P8_PROF /* the sections (without it: the load alone, no timer reads in the engine) */
+    const uint32_t budget = prof_frames * 544u;
+    for (int k = 0; k < PR_N; k++) {
+      bench_puts(" ");
+      bench_int(budget ? (int32_t)((uint64_t)prof_sum[k] * 1000u / budget) : 0);
+    }
+#endif
+    bench_puts("\n");
+    to_engine(0xB0, 120, 0);
+    at = now, phase = 3;
+  } else if (phase == 3 && bench_r == bench_w && now - at >= 100u) {
+    /* sent while quiet: an overloaded audio() leaves no time for USB */
+    if (++s == B_N) {
+      bench_puts("END\n");
+      s = -1;
+    }
+    phase = 0;
+  }
+  {
+    static int shown = -2;
+    if (shown != s) {
+      shown = s;
+      char t[32] = "BENCH ";
+      format_int(t + 6, s < 0 ? 0 : s + 1);
+      rect(0, 100, SCREEN_W, 20, BLACK);
+      text(10, 100, t, WHITE, FONT_SMALL);
+    }
+  }
+  bench_pump();
+}
+#endif
+
 /* ---------------------------------------------------------------- the screen */
 #define DIM RGB(110, 110, 110)
 #define DARK RGB(40, 40, 40)
@@ -737,23 +856,50 @@ static void draw_focus(void) {
   }
 }
 static void draw_status(void) {
-  static const char *const VOICE_LABEL[] = {"POLY", "MONO"};
-  char s[12];
   rect(0, 142, SCREEN_W, 16, BLACK);
   int x = 6;
+#if !P8_PROF
+  static const char *const VOICE_LABEL[] = {"POLY", "MONO"};
+  char s[12];
   int arp_on = store.g[G_ARPMODE] > 0 || (store.g[G_ARPMODE] < 0 && patch[149]);
   x = text(x, 142, arp_on ? "ARP" : "arp", arp_on ? RGB(255, 100, 170) : DARK, FONT_SMALL) + 8;
   x = text(x, 142, patch[71] ? "UNI" : "uni", patch[71] ? RGB(255, 220, 70) : DARK, FONT_SMALL) + 8;
   x = text(x, 142, VOICE_LABEL[store.g[G_MONO]], DIM, FONT_SMALL) + 8;
   s[0] = 'O', s[1] = store.g[G_OCT] < 0 ? '-' : '+', s[2] = (char)('0' + (store.g[G_OCT] < 0 ? -store.g[G_OCT] : store.g[G_OCT])), s[3] = 0;
   x = text(x, 142, s, DIM, FONT_SMALL) + 8;
-  format_int(s, (int32_t)cpu_load);
-  int n = 0;
-  while (s[n]) {
-    n++;
+#endif
+  { /* the mean / the worst block, over the last half second */
+    char c[16];
+    format_int(c, cpu_avg);
+    int n = 0;
+    while (c[n]) {
+      n++;
+    }
+    c[n++] = '/';
+    format_int(c + n, cpu_pk);
+    while (c[n]) {
+      n++;
+    }
+    c[n] = '%', c[n + 1] = 0;
+    text(SCREEN_W - 6 - text_width(c, FONT_SMALL), 142, c, cpu_pk > 85 ? RGB(255, 80, 80) : DARK, FONT_SMALL);
   }
-  s[n] = '%', s[n + 1] = 0;
-  text(SCREEN_W - 6 - text_width(s, FONT_SMALL), 142, s, cpu_load > 85 ? RGB(255, 80, 80) : DARK, FONT_SMALL);
+#if P8_PROF /* control, oscillators, VCF, VCA, FX: % of the time, in place of the labels */
+  {
+    static const char L[PR_N] = {'K', 'O', 'F', 'A', 'X'};
+    char t[40];
+    int n = 0;
+    for (int k = 0; k < PR_N; k++) {
+      t[n++] = L[k];
+      format_int(t + n, prof_pc[k]);
+      while (t[n]) {
+        n++;
+      }
+      t[n++] = ' ';
+    }
+    t[n - 1] = 0;
+    text(x, 142, t, DIM, FONT_SMALL);
+  }
+#endif
   (void)x;
 }
 static void draw_col(int k) {
@@ -908,6 +1054,10 @@ static void handle_midi(void) {
 }
 
 void loop(void) {
+#if P8_BENCH
+  bench_step();
+  return;
+#endif
   static uint8_t held[KEY_COUNT];
   /* keys */
   for (int k = 0; k < KEY_COUNT; k++) {
@@ -1090,8 +1240,16 @@ void loop(void) {
     dirty |= D_FOCUS;
   }
   static uint32_t status_at;
-  if (millis() - status_at > 500) { /* the CPU load */
+  if (millis() - status_at > 500 && cpu_n && !cpu_take) { /* the CPU load */
     status_at = millis();
+    cpu_avg = (int)(cpu_sum / cpu_n / 10), cpu_pk = (int)(cpu_peak / 10);
+#if P8_PROF
+    const uint32_t budget = prof_frames * 544u; /* ticks() per frame: 24 MHz / 44.1 kHz */
+    for (int k = 0; k < PR_N; k++) {
+      prof_pc[k] = budget ? (int)((uint64_t)prof_sum[k] * 100u / budget) : 0;
+    }
+#endif
+    cpu_take = 1;
     dirty |= D_STATUS;
   }
   redraw();

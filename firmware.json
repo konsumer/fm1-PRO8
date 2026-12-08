@@ -1,10 +1,14 @@
 {
   "name": "PRO8",
-  "version": "0.2",
+  "version": "0.3",
   "identity": "FM-1_07",
   "options": {
     "usb_audio": true,
     "trs_midi": true,
-    "midi_clock": true
+    "midi_clock": true,
+    "second_core": true
+  },
+  "cflags": {
+    "src/p800*.c": ["-O2"]
   }
 }

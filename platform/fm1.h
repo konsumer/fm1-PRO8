@@ -25,6 +25,9 @@
 #ifndef FOMA_BLUETOOTH
 #define FOMA_BLUETOOTH 0 /* bluetooth: BLE MIDI, bt_*() / ble_*() (and audio from a phone: the "mvave" platform) */
 #endif
+#ifndef FOMA_SECOND_CORE
+#define FOMA_SECOND_CORE 0 /* second_core: the chip's second CPU takes a share of audio(): core2_*() */
+#endif
 /* FOMA_MVAVE: 1 when built on M-VAVE's FM1 SDK ("platform": "mvave" in firmware.json), else Felucca's platform */
 #ifndef FOMA_MVAVE
 #define FOMA_MVAVE 0
@@ -38,6 +41,21 @@ void audio(int32_t *out, uint32_t frames);
 #define SAMPLE_RATE 44100u
 uint32_t millis(void); /* ms since power-on */
 uint32_t micros(void); /* us, wraps every ~179 s: use differences */
+uint32_t ticks(void);  /* 24 MHz, for timing code (differences only; the emulator: micros x 24) */
+
+#if FOMA_SECOND_CORE
+/* ---- the second core ("second_core": true; Felucca's platform on the FM-1 only). audio() hands a job over, does
+ * its own share, then waits for it, all in the same audio() call: never from loop(). The job runs on the other
+ * core at the same time: it must not touch what audio() works on meanwhile, and calls nothing of this file.
+ *   if (core2_run(half, 1)) { half(0); if (core2_wait() < 0) half(1); } else { half(0); half(1); }
+ * Some FM-1s cannot run it reliably: a failure (a misread, a fault, a late job) stops it for good (until power-off)
+ * and core2_wait() says to run the job yourself. The emulator and the "mvave" platform: core2_run() is always 0 */
+int core2_run(void (*fn)(uint32_t), uint32_t arg); /* 1: the second core runs fn(arg) now; 0: run it yourself */
+int core2_wait(void);                              /* after a 1 from core2_run: 0 once fn(arg) is done; -1: it was dropped, run it yourself */
+int core2_state(void);                             /* 1 running; 0 not there; -1 misread, -2 late, -3 off since an earlier failure, -4 fault,
+                                                    * -5 did not start */
+void core2_misread(uint32_t w[7]);                 /* after a -1: the refused job (request; done, fn, arg, check as it read them; complete, request) */
+#endif
 
 /* ---- keys: 27, bit 0 = F3 .. bit 26 = G5. "pressed" / "released" are for this pass of loop() */
 #define KEY_COUNT 27

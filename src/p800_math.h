@@ -54,21 +54,8 @@ static inline uint32_t p8_exp2(int32_t l) {
   return i <= -2 ? 0 : m >> (30 - i);
 }
 
-static inline int p8_msb(uint32_t x) { /* index of the highest set bit, x > 0 */
-  int n = 0;
-  if (x >> 16) {
-    n += 16, x >>= 16;
-  }
-  if (x >> 8) {
-    n += 8, x >>= 8;
-  }
-  if (x >> 4) {
-    n += 4, x >>= 4;
-  }
-  if (x >> 2) {
-    n += 2, x >>= 2;
-  }
-  return n + (int)(x >> 1);
+static inline int p8_msb(uint32_t x) { /* index of the highest set bit, x > 0 (0: 0); the chip has clz */
+  return x ? 31 - __builtin_clz(x) : 0;
 }
 
 /* log2(x) in Q16, x > 0 */

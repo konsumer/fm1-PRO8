@@ -7,5 +7,8 @@
     "trs_midi": true,
     "midi_clock": true,
     "second_core": true
+  },
+  "cflags": {
+    "src/p800*.c": ["-O2"]
   }
 }

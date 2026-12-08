@@ -711,7 +711,8 @@ static void bench_step(void) {
       to_engine(0x90, (uint8_t)CHORD[i], 100);
     }
     at = now, phase = 1;
-  } else if (phase == 1 && now - at >= (forced ? 1000u : 300u)) { /* settled: measure from here */
+  } else if (phase == 1 && now - at >= (forced ? (notes ? 1000u : 8000u) : 300u)) { /* settled: measure from here
+                                                                                     * (idle: the last sound's tail gone) */
     cpu_take = 1;
     at = now, phase = 2;
   } else if (phase == 2 && now - at >= (forced ? 3000u : 700u) && !cpu_take && cpu_n) {

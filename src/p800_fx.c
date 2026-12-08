@@ -66,6 +66,7 @@ static struct {
   int32_t bl1, bl2, br1, br2;                           /* BBD low-pass states */
   int activeDlType, lastDlType, activeRvType, lastRvType, shActive;
   int32_t dyl, dyr, ryl, ryr; /* last half-rate outputs (for the interpolation) */
+  uint32_t pos;               /* samples processed (the reverb's gains every 64: in step whatever the calls' sizes) */
 } F;
 
 static int32_t u16(int k) { return F.p[k]; } /* p / 65535 ~ p / 65536 */
@@ -302,7 +303,7 @@ void p8fx_process(const int32_t *in, int32_t *out, int n) {
       static int32_t g[8]; /* feedback gains: 10^(-3 dl / (rt60 sr)) (1 - 0.12 shim) */
       for (int k = 0; k < 8; k++) {
         int32_t dl = m16(FDN_BASE_Q16[k], F.rvScaleCur); /* Q16 samples */
-        if ((i & 63) == 0) {
+        if (((F.pos + (uint32_t)i) & 63) == 0) {
           /* -log2 g = 3 log2(10) dl / sr / rt60 */
           int32_t lx = L2_3LOG10 + p8_log2((uint32_t)dl) - (16 << 16) - L2_SR2 - lrt;
           int32_t ng = (int32_t)p8_exp2(lx + (16 << 16)); /* Q16 */
@@ -347,4 +348,5 @@ void p8fx_process(const int32_t *in, int32_t *out, int n) {
     out[2 * i + 3] = R[1] + er;
     F.dyl = el, F.dyr = er;
   }
+  F.pos += (uint32_t)n;
 }

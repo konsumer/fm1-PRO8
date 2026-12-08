@@ -208,17 +208,13 @@ void audio(int32_t *out, uint32_t frames) {
   }
   for (uint32_t o = 0; o < frames; o += 256) {
     int n = frames - o > 256 ? 256 : (int)(frames - o);
-    p8_render(mono_buf, n);
+    p8_render_fx(mono_buf, st_buf, n); /* the voices, and the effects alongside on the other core */
 #if P8_PROF
-    const uint32_t fx0 = ticks();
-    p8fx_process(mono_buf, st_buf, n);
-    prof_sum[PR_FX] += ticks() - fx0;
+    prof_sum[PR_FX] += p8_fx_ticks;
     for (int k = 0; k < P8_PR_N; k++) {
       prof_sum[k] += p8_prof[k];
     }
     prof_frames += n;
-#else
-    p8fx_process(mono_buf, st_buf, n);
 #endif
     for (int i = 0; i < 2 * n; i++) {
       int32_t y = (int32_t)(((int64_t)st_buf[i] * level) >> 14);

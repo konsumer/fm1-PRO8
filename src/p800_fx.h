@@ -37,3 +37,4 @@ void p8fx_init(void);
 void p8fx_set(int k, int v);
 void p8fx_set_tempo(uint32_t bpm100);
 void p8fx_process(const int32_t *in, int32_t *out, int n); /* in: mono Q15; out: L R L R, Q15; n even */
+/* (the same in any sizes: 256 at once or 16 at a time gives the same output) */

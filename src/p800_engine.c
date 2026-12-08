@@ -10,6 +10,7 @@
  *     (above the FM-1's Nyquist), the 17 kHz output one-pole stays */
 #include "p800_engine.h"
 #include "p800_math.h"
+#include "p800_fx.h"
 #include "fm1.h" /* sine() */
 
 #define STEAL_N 221 /* 5 ms fade of a stolen voice, samples */
@@ -1236,11 +1237,21 @@ static struct {
   uint8_t act[P8_NV];
   int32_t g0[P8_NV], gstep[P8_NV];
   int32_t mix[2][P8_CR];
-  int v1; /* core 1 runs voices v1.. */
+  int v1;              /* core 1 runs voices v1.. */
+  const int32_t *fxIn; /* and first the effects of the chunk before (0: none) */
+  int32_t *fxOut;
+  uint32_t fxT, vT, vN; /* ticks: the effects, core 0's voices; core 0's running voices */
+  int32_t cf, cv;       /* smoothed ticks a chunk: the effects, a voice (the split; the sound does not depend on it) */
 } RV;
+uint32_t p8_fx_ticks; /* the effects' time this block (p8_render_fx) */
 
 static void runVoices(uint32_t k) {
   int32_t *mix = RV.mix[k];
+  const uint32_t t0 = ticks();
+  if (k && RV.fxIn) {
+    p8fx_process(RV.fxIn, RV.fxOut, P8_CR);
+    RV.fxT = ticks() - t0;
+  }
   for (int s = 0; s < P8_CR; s++) {
     mix[s] = 0;
   }
@@ -1264,6 +1275,9 @@ static void runVoices(uint32_t k) {
         break;
     }
   }
+  if (!k) {
+    RV.vT = ticks() - t0;
+  }
 }
 
 #if defined(FOMA_SECOND_CORE) && FOMA_SECOND_CORE
@@ -1284,7 +1298,9 @@ static int twoCores(void (*fn)(uint32_t)) {
 }
 #endif
 
-void p8_render(int32_t *out, int n) {
+static void render(int32_t *out, int32_t *st, int n) {
+  RV.fxIn = 0;
+  p8_fx_ticks = 0;
 #if P8_PROF
   const uint32_t t0 = ticks();
   for (int k = 0; k < P8_PR_N; k++) {
@@ -1294,6 +1310,9 @@ void p8_render(int32_t *out, int n) {
   if (!E.has_patch) {
     for (int s = 0; s < n; s++) {
       out[s] = 0;
+    }
+    if (st) {
+      p8fx_process(out, st, n);
     }
     return;
   }
@@ -1341,18 +1360,31 @@ void p8_render(int32_t *out, int n) {
       RV.act[i] = VA_RUN, RV.g0[i] = g0, RV.gstep[i] = gstep;
       busy++;
     }
-    /* core 1: the upper voices, about half the running ones */
-    int half = (busy + 1) / 2, v1 = 0;
+    /* core 1: the upper voices, and the effects of the chunk before: core 0 gets enough voices to match */
+    int c1 = busy / 2;
+    if (RV.fxIn && RV.cv > 0) {
+      c1 = (int)(((int64_t)busy * RV.cv - RV.cf + RV.cv) / (2 * RV.cv)); /* (rounded) */
+      c1 = c1 < 0 ? 0 : c1 > busy ? busy
+                                  : c1;
+    }
+    int half = busy - c1, v1 = 0;
     while (v1 < P8_NV && half > 0) {
       half -= RV.act[v1++] == VA_RUN;
     }
     RV.v1 = v1;
-    int two = 0;
+    int two = RV.fxIn != 0;
     for (int i = v1; i < P8_NV; i++) {
       two |= RV.act[i] != VA_SKIP;
     }
     if (!two || !twoCores(runVoices)) {
       runVoices(0), runVoices(1);
+    }
+    if (RV.fxIn) {
+      p8_fx_ticks += RV.fxT;
+      RV.cf += ((int32_t)RV.fxT - RV.cf) >> 3;
+    }
+    if (busy - c1 > 0) {
+      RV.cv += ((int32_t)(RV.vT / (uint32_t)(busy - c1)) - RV.cv) >> 3;
     }
     for (int s = 0; s < P8_CR; s++) { /* DC block, output one-pole, calibrated level */
       int32_t x = RV.mix[0][s] + RV.mix[1][s];
@@ -1362,11 +1394,25 @@ void p8_render(int32_t *out, int n) {
       E.lp1_x = y, E.lp1_y = lo;
       out[o + s] = m30(lo, OUT_GAIN_Q30) >> 7; /* Q22 -> Q15 */
     }
+    if (st) {
+      RV.fxIn = out + o, RV.fxOut = st + 2 * o;
+    }
+  }
+  if (RV.fxIn) { /* the last chunk's effects */
+    const uint32_t t = ticks();
+    p8fx_process(RV.fxIn, RV.fxOut, P8_CR);
+    p8_fx_ticks += ticks() - t;
+    RV.fxIn = 0;
   }
 #if P8_PROF
   p8_prof[P8_PR_CTRL] = ticks() - t0 - p8_prof[P8_PR_OSC] - p8_prof[P8_PR_VCF] - p8_prof[P8_PR_VCA];
 #endif
 }
+
+void p8_render(int32_t *out, int n) { render(out, 0, n); }
+/* p8_render, then p8fx_process(out, st, n): the same output, the effects of each 16 samples alongside the voices of
+ * the next on two cores */
+void p8_render_fx(int32_t *out, int32_t *st, int n) { render(out, st, n); }
 
 /* ---------------------------------------------------------------- settings */
 void p8_init(uint32_t seed) {

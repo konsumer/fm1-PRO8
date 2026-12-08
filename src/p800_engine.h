@@ -14,6 +14,8 @@ void p8_note_on(int n, int vel);
 void p8_note_off(int n);
 void p8_all_notes_off(void);
 void p8_render(int32_t *out, int n); /* mono, Q15 (PRO8's calibrated level), n a multiple of P8_CR */
+void p8_render_fx(int32_t *out, int32_t *st, int n); /* and p8fx_process(out, st, n), overlapped: the same */
+extern uint32_t p8_fx_ticks;                          /* p8_render_fx: the effects' ticks() (either core) */
 
 /* user settings */
 void p8_set_voices(int n);         /* polyphony 1..8 */
